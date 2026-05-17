@@ -3,14 +3,14 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Spikapotam Greek Tutor</title>
+    <title>Spikapotam · Голосовая практика греческого</title>
     <link rel="stylesheet" href="/styles.css">
   </head>
   <body>
     <header class="topbar">
       <div>
         <p class="eyebrow">Spikapotam</p>
-        <h1>Греческий разговор</h1>
+        <h1>Голосовая практика греческого</h1>
       </div>
     </header>
 
@@ -18,29 +18,29 @@
       <section class="conversation-panel" aria-labelledby="conversationTitle">
         <div class="section-head">
           <div>
-            <p class="eyebrow">Тема и персонаж</p>
-            <h2 id="conversationTitle">Новый сценарий</h2>
+            <p class="eyebrow">Тренировка</p>
+            <h2 id="conversationTitle">Сценарий практики</h2>
           </div>
-          <button id="newConversationButton" class="primary-button" type="button">Новый разговор</button>
+          <button id="newConversationButton" class="primary-button" type="button">Создать сценарий</button>
         </div>
 
         <div class="scenario-grid">
           <div class="scenario-block">
-            <span class="field-label">Персонаж</span>
-            <strong id="characterName">Еще не создан</strong>
-            <p id="characterRole">Сценарий появится после генерации.</p>
+            <span class="field-label">Собеседник</span>
+            <strong id="characterName">Не выбран</strong>
+            <p id="characterRole">Роль появится после создания сценария.</p>
           </div>
           <div class="scenario-block">
-            <span class="field-label">Задача</span>
-            <strong id="topicTitle">Случайная тема</strong>
-            <p id="learnerMission">Spikapotam подготовит тему заранее.</p>
+            <span class="field-label">Задание</span>
+            <strong id="topicTitle">Сценарий не создан</strong>
+            <p id="learnerMission">Задание появится после подготовки.</p>
           </div>
         </div>
 
         <div class="target-words-bar" aria-label="Целевые слова сценария">
-          <span class="field-label">Слова для этого разговора</span>
+          <span class="field-label">Целевые слова</span>
           <div id="targetWordsList" class="target-words-list">
-            <span>После генерации появится короткий набор из общего словаря.</span>
+            <span class="empty-state">Список появится после создания сценария.</span>
           </div>
         </div>
 
@@ -49,27 +49,27 @@
             <span>ε</span>
           </div>
           <div class="voice-copy">
-            <span class="field-label">Голосовая сессия</span>
-            <strong id="voiceState">Отключена</strong>
-            <p id="voiceDetail">Голосовой режим</p>
+            <span class="field-label">Голосовая тренировка</span>
+            <strong id="voiceState">Не активна</strong>
+            <p id="voiceDetail">Проверка подключения</p>
           </div>
           <div class="voice-actions">
-            <button id="startButton" class="primary-button" type="button">Микрофон</button>
-            <button id="stopButton" class="ghost-button" type="button" disabled>Стоп</button>
+            <button id="startButton" class="primary-button" type="button">Начать</button>
+            <button id="stopButton" class="ghost-button" type="button" disabled>Завершить</button>
           </div>
         </div>
 
         <div class="transcript-panel">
           <div class="transcript-card">
             <div class="transcript-head">
-              <span class="field-label">Персонаж</span>
-              <button id="translateAssistantButton" class="mini-button" type="button" disabled>Перевод</button>
+              <span class="field-label">Собеседник</span>
+              <button id="translateAssistantButton" class="mini-button" type="button" disabled>Показать перевод</button>
             </div>
             <p id="assistantTranscript" class="live-text greek-text">...</p>
             <p id="assistantTranslation" class="translation-text" hidden></p>
           </div>
           <div class="transcript-card">
-            <span class="field-label">Ученик</span>
+            <span class="field-label">Вы</span>
             <p id="userTranscript" class="live-text">...</p>
           </div>
         </div>
@@ -78,10 +78,9 @@
       <section class="feedback-panel" aria-labelledby="feedbackTitle">
         <div class="section-head">
           <div>
-            <p class="eyebrow">Чат-монолог</p>
-            <h2 id="feedbackTitle">История</h2>
+            <h2 id="feedbackTitle">Журнал тренировки</h2>
           </div>
-          <button id="clearFeedbackButton" class="ghost-button" type="button">Очистить</button>
+          <button id="clearFeedbackButton" class="ghost-button" type="button">Очистить журнал</button>
         </div>
         <div id="feedbackList" class="feedback-list" aria-live="polite"></div>
       </section>
@@ -89,18 +88,18 @@
       <aside class="words-panel" aria-labelledby="wordsTitle">
         <div class="section-head">
           <div>
-            <p class="eyebrow">Греческие слова</p>
-            <h2 id="wordsTitle">Словарь · <span id="wordCount">0</span></h2>
+            <p class="eyebrow">Материалы</p>
+            <h2 id="wordsTitle">Активный словарь · <span id="wordCount">0</span></h2>
           </div>
-          <button id="resetWordsButton" class="ghost-button" type="button">Обновить</button>
+          <button id="resetWordsButton" class="ghost-button" type="button">Обновить список</button>
         </div>
 
         <div class="word-form">
-          <textarea id="wordImportInput" class="word-import-textarea" placeholder="λέξεις" autocomplete="off"></textarea>
-          <button id="addWordButton" class="primary-button" type="button">Добавить</button>
+          <textarea id="wordImportInput" class="word-import-textarea" placeholder="Вставьте греческие слова или фразы" autocomplete="off"></textarea>
+          <button id="addWordButton" class="primary-button" type="button">Добавить слова</button>
         </div>
 
-        <input id="wordSearchInput" class="search-input" type="search" placeholder="Поиск" autocomplete="off">
+        <input id="wordSearchInput" class="search-input" type="search" placeholder="Поиск по словарю" autocomplete="off">
         <div id="wordsList" class="words-list"></div>
       </aside>
     </main>

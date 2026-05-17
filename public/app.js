@@ -25,6 +25,23 @@ const els = {
   voiceOrbit: document.querySelector(".voice-orbit")
 };
 
+const COPY = {
+  buttons: {
+    createScenario: "Создать сценарий",
+    addWords: "Добавить слова",
+    startPractice: "Начать",
+    showTranslation: "Показать перевод",
+    hideTranslation: "Скрыть перевод"
+  },
+  status: {
+    inactive: "Не активна",
+    connecting: "Подключение",
+    live: "Идёт тренировка",
+    listening: "Слушает",
+    processing: "Обрабатывает"
+  }
+};
+
 const state = {
   words: [],
   scenario: null,
@@ -44,7 +61,7 @@ async function init() {
   bindEvents();
   refreshStatus();
   const loaded = await loadDictionary();
-  if (loaded) addFeedback("Система", "Словарь загружен.", "warning");
+  if (loaded) addFeedback("Сервис", "Активный словарь загружен.");
 }
 
 function bindEvents() {
@@ -64,8 +81,8 @@ function bindEvents() {
 
 async function refreshStatus() {
   try {
-    await getJson("/api/status");
-    els.voiceDetail.textContent = "Голосовой режим";
+    const status = await getJson("/api/status");
+    els.voiceDetail.textContent = status.hasOpenAIKey ? "Сервис готов" : "API-ключ не настроен";
   } catch (error) {
     addFeedback("Ошибка", error.message, "error");
   }
@@ -73,21 +90,20 @@ async function refreshStatus() {
 
 async function createScenario() {
   stopRealtime();
-  setBusy(els.newConversationButton, true, "Генерация");
+  setBusy(els.newConversationButton, true, "Создание");
   try {
     const payload = { knownWords: state.words };
     const result = await postJson("/api/scenario", payload);
     state.scenario = result;
     renderScenario(result.scenario);
     addFeedback(
-      "Новый сценарий",
-      `${result.scenario.topicTitle}\nПерсонаж: ${result.scenario.characterName}, ${result.scenario.characterRole}`,
-      "warning"
+      "Сценарий",
+      `${result.scenario.topicTitle}\nСобеседник: ${result.scenario.characterName}, ${result.scenario.characterRole}`
     );
   } catch (error) {
-    addFeedback("Сценарий не создан", error.message, "error");
+    addFeedback("Не удалось создать сценарий", error.message, "error");
   } finally {
-    setBusy(els.newConversationButton, false, "Новый разговор");
+    setBusy(els.newConversationButton, false, COPY.buttons.createScenario);
   }
 }
 
@@ -113,7 +129,7 @@ async function startRealtime() {
     if (!state.scenario) return;
   }
 
-  setBusy(els.startButton, true, "Подключение");
+  setBusy(els.startButton, true, COPY.status.connecting);
   try {
     const pc = new RTCPeerConnection();
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -131,7 +147,7 @@ async function startRealtime() {
 
     const dc = pc.createDataChannel("oai-events");
     dc.addEventListener("open", () => {
-      els.voiceState.textContent = "Подключена";
+      els.voiceState.textContent = COPY.status.live;
       els.stopButton.disabled = false;
       els.voiceOrbit.classList.add("is-live");
       sendInitialGreeting();
@@ -160,9 +176,9 @@ async function startRealtime() {
     state.localStream = stream;
   } catch (error) {
     stopRealtime();
-    addFeedback("Ошибка голоса", error.message, "error");
+    addFeedback("Голосовая тренировка", error.message, "error");
   } finally {
-    setBusy(els.startButton, false, "Микрофон");
+    setBusy(els.startButton, false, COPY.buttons.startPractice);
   }
 }
 
@@ -176,7 +192,7 @@ function stopRealtime() {
   state.pc = null;
   state.localStream = null;
   els.stopButton.disabled = true;
-  els.voiceState.textContent = "Отключена";
+  els.voiceState.textContent = COPY.status.inactive;
   els.voiceOrbit.classList.remove("is-live");
 }
 
@@ -193,7 +209,7 @@ function sendInitialGreeting() {
     response: {
       output_modalities: ["audio"],
       instructions: [
-        "Начни разговор в заданной роли.",
+        "Начни тренировку в заданной роли.",
         "Произнеси только одну короткую греческую реплику.",
         `Используй эту первую реплику, если она естественна: ${scenario.starterGreek}`,
         "Не произноси русский текст."
@@ -215,11 +231,11 @@ function handleRealtimeMessage(message) {
   }
 
   if (event.type === "input_audio_buffer.speech_started") {
-    els.voiceState.textContent = "Слушает";
+    els.voiceState.textContent = COPY.status.listening;
   }
 
   if (event.type === "input_audio_buffer.speech_stopped") {
-    els.voiceState.textContent = "Проверяет";
+    els.voiceState.textContent = COPY.status.processing;
   }
 
   if (event.type === "conversation.item.input_audio_transcription.completed") {
@@ -246,16 +262,16 @@ function handleRealtimeMessage(message) {
     setAssistantTranscript(transcript || "...");
     validateAssistantWords(transcript);
     state.audioTranscriptBuffer = "";
-    els.voiceState.textContent = "Подключена";
+    els.voiceState.textContent = COPY.status.live;
   }
 
   if (event.type === "response.done") {
     captureResponseDone(event);
-    els.voiceState.textContent = "Подключена";
+    els.voiceState.textContent = COPY.status.live;
   }
 
   if (event.type === "error") {
-    addFeedback("Ошибка голоса", event.error?.message || JSON.stringify(event.error), "error");
+    addFeedback("Голосовая тренировка", event.error?.message || JSON.stringify(event.error), "error");
   }
 }
 
@@ -265,8 +281,8 @@ function handleUserTranscript(transcript) {
   const queued = queueUnknownWordsForImport(unknown);
   if (queued.length) {
     addFeedback(
-      "Словарь",
-      `В поле добавления: ${queued.join(", ")}`,
+      "Активный словарь",
+      `В очередь добавления: ${queued.join(", ")}`,
       "warning"
     );
   }
@@ -285,13 +301,13 @@ function requestCorrection(transcript, queuedWords) {
       instructions: [
         "Ты строгий преподаватель греческого.",
         "Ответь только по-русски и только текстом, максимально компактно.",
-        `Фраза ученика: ${transcript || "(нет распознанного текста)"}`,
+        `Фраза пользователя: ${transcript || "(нет распознанного текста)"}`,
         `Новые слова ждут добавления в словарь: ${queuedWords.length ? queuedWords.join(", ") : "нет"}`,
         `Текущий словарь пользователя: ${allowedWords}`,
         "Не считай новое слово ошибкой только потому, что оно новое.",
         "Проверь грамматику, форму, порядок слов и естественность.",
         "Формат в одну строку до 180 символов:",
-        "Испр.: ... | Лучше: ... | Почему: ...",
+        "Исправление: ... | Лучше: ... | Причина: ...",
         "Греческий вариант в поле Лучше должен использовать текущий словарь."
       ].join("\n")
     }
@@ -304,7 +320,7 @@ function requestGreekReply() {
     response: {
       output_modalities: ["audio"],
       instructions: [
-        "Ответь ученику голосом только на греческом.",
+        "Ответь пользователю голосом только на греческом.",
         "Одна короткая реплика или один вопрос.",
         "Используй только слова из текущего словаря пользователя.",
         "Не произноси русские исправления."
@@ -329,19 +345,19 @@ function buildRealtimeInstructions() {
   const targetWords = scenario?.targetWords?.join(", ") || "";
 
   return [
-    "Ты строгий голосовой преподаватель греческого языка для русскоязычного ученика.",
+    "Ты строгий голосовой преподаватель греческого языка для русскоязычного пользователя.",
     `Текущий словарь пользователя: ${allowedWords}`,
-    "Ученик может отвечать как умеет. Новые слова ученика приложение помещает в поле добавления словаря.",
+    "Пользователь может отвечать как умеет. Новые слова пользователя приложение помещает в очередь добавления словаря.",
     "Голосом говори только по-гречески, коротко: одна реплика или вопрос.",
     "Не произноси русские исправления голосом.",
-    "Текстом пиши только по-русски и компактно: Испр.: ... | Лучше: ... | Почему: ...",
+    "Текстом пиши только по-русски и компактно: Исправление: ... | Лучше: ... | Причина: ...",
     "Критично исправляй грамматику, форму, порядок слов и естественность.",
     scenario
       ? [
           `Тема: ${scenario.topicTitle}`,
-          `Персонаж: ${scenario.characterName}, ${scenario.characterRole}`,
+          `Собеседник: ${scenario.characterName}, ${scenario.characterRole}`,
           `Характер: ${scenario.characterPersonality}`,
-          `Задача ученика: ${scenario.learnerMission}`,
+          `Задание пользователя: ${scenario.learnerMission}`,
           `Целевые слова: ${targetWords}`
         ].join("\n")
       : ""
@@ -376,7 +392,7 @@ function setAssistantTranscript(text) {
     state.assistantTranslationText = "";
     els.assistantTranslation.textContent = "";
     els.assistantTranslation.hidden = true;
-    els.translateAssistantButton.textContent = "Перевод";
+    els.translateAssistantButton.textContent = COPY.buttons.showTranslation;
   }
 
   els.translateAssistantButton.disabled = !hasAssistantText(value);
@@ -388,7 +404,7 @@ async function toggleAssistantTranslation() {
 
   if (!els.assistantTranslation.hidden) {
     els.assistantTranslation.hidden = true;
-    els.translateAssistantButton.textContent = "Перевод";
+    els.translateAssistantButton.textContent = COPY.buttons.showTranslation;
     return;
   }
 
@@ -405,7 +421,7 @@ async function toggleAssistantTranslation() {
     showAssistantTranslation();
   } catch (error) {
     addFeedback("Перевод", error.message, "error");
-    els.translateAssistantButton.textContent = "Перевод";
+    els.translateAssistantButton.textContent = COPY.buttons.showTranslation;
   } finally {
     els.translateAssistantButton.disabled = !hasAssistantText(source);
   }
@@ -414,7 +430,7 @@ async function toggleAssistantTranslation() {
 function showAssistantTranslation() {
   els.assistantTranslation.textContent = state.assistantTranslationText || "";
   els.assistantTranslation.hidden = false;
-  els.translateAssistantButton.textContent = "Скрыть";
+  els.translateAssistantButton.textContent = COPY.buttons.hideTranslation;
 }
 
 function hasAssistantText(text) {
@@ -430,7 +446,7 @@ function appendCorrectionDelta(id, delta, options = {}) {
     }
   }
   if (!node) {
-    node = addFeedback("Испр.", "", "normal", id);
+    node = addFeedback("Исправление", "", "normal", id);
     state.textNodes.set(id, node);
   }
   const paragraph = node.querySelector("p");
@@ -450,7 +466,7 @@ function validateAssistantWords(transcript) {
   const unknown = getUnknownGreekWords(transcript);
   if (!unknown.length) return;
   addFeedback(
-    "Словарь",
+    "Активный словарь",
     `В ответе встретилось новое слово: ${unknown.join(", ")}`,
     "warning"
   );
@@ -484,14 +500,18 @@ async function addWordsFromImport() {
       renderWords();
       syncRealtimeVocabulary();
       els.wordImportInput.value = "";
-      addFeedback("Словарь", `Добавлено: ${added.map((word) => word.greek).join(", ")}`, "warning");
+      addFeedback(
+        "Активный словарь",
+        `Добавлены слова: ${added.map((word) => word.greek).join(", ")}`,
+        "warning"
+      );
     } else {
-      addFeedback("Словарь", "Новых слов не найдено.", "warning");
+      addFeedback("Активный словарь", "Новых слов не найдено.", "warning");
     }
   } catch (error) {
-    addFeedback("Словарь", error.message, "error");
+    addFeedback("Активный словарь", error.message, "error");
   } finally {
-    setBusy(els.addWordButton, false, "Добавить");
+    setBusy(els.addWordButton, false, COPY.buttons.addWords);
   }
 }
 
@@ -509,7 +529,7 @@ async function removeWord(greek) {
     renderWords();
     syncRealtimeVocabulary();
   } catch (error) {
-    addFeedback("Словарь", error.message, "error");
+    addFeedback("Активный словарь", error.message, "error");
   }
 }
 
@@ -581,7 +601,7 @@ async function loadDictionary() {
   } catch {
     state.words = [];
     renderWords();
-    addFeedback("Словарь", "Не удалось загрузить файл словаря.", "error");
+    addFeedback("Активный словарь", "Не удалось загрузить файл словаря.", "error");
     return false;
   }
 }
@@ -630,5 +650,6 @@ async function parseJsonResponse(response) {
 
 function setBusy(button, busy, label) {
   button.disabled = busy;
+  button.setAttribute("aria-busy", String(busy));
   button.textContent = label;
 }

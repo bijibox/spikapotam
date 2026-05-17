@@ -98,11 +98,11 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    sendJson(res, 405, { error: "Method not allowed" });
+    sendJson(res, 405, { error: "Метод запроса не поддерживается." });
   } catch (error) {
     console.error(error);
     sendJson(res, 500, {
-      error: "Internal server error",
+      error: "Внутренняя ошибка сервера.",
       detail: error instanceof Error ? error.message : String(error)
     });
   }
@@ -169,7 +169,7 @@ function mergeDictionaryWords(existingWords, importedWords) {
 async function handleScenario(req, res) {
   if (!OPENAI_API_KEY) {
     sendJson(res, 401, {
-      error: "OPENAI_API_KEY is required to start Spikapotam."
+      error: "Для создания сценария нужен OPENAI_API_KEY."
     });
     return;
   }
@@ -178,7 +178,7 @@ async function handleScenario(req, res) {
   const knownWords = await readDictionary();
   if (knownWords.length < 20) {
     sendJson(res, 400, {
-      error: "Add at least 20 Greek words to the dictionary before starting a conversation."
+      error: "Добавьте в активный словарь минимум 20 греческих слов перед созданием сценария."
     });
     return;
   }
@@ -210,7 +210,7 @@ async function handleScenario(req, res) {
 async function handleWordImport(req, res) {
   if (!OPENAI_API_KEY) {
     sendJson(res, 401, {
-      error: "OPENAI_API_KEY is required to use Spikapotam."
+      error: "Для добавления слов нужен OPENAI_API_KEY."
     });
     return;
   }
@@ -253,7 +253,7 @@ async function handleWordRemove(req, res) {
 async function handleTranslation(req, res) {
   if (!OPENAI_API_KEY) {
     sendJson(res, 401, {
-      error: "OPENAI_API_KEY is required to use Spikapotam."
+      error: "Для перевода нужен OPENAI_API_KEY."
     });
     return;
   }
@@ -276,7 +276,7 @@ async function handleTranslation(req, res) {
 async function handleRealtimeSession(req, res, scenarioId) {
   if (!OPENAI_API_KEY) {
     sendJson(res, 401, {
-      error: "OPENAI_API_KEY is required to start the voice session."
+      error: "Для голосовой тренировки нужен OPENAI_API_KEY."
     });
     return;
   }
@@ -285,14 +285,14 @@ async function handleRealtimeSession(req, res, scenarioId) {
   const lesson = scenarioStore.get(scenarioId);
   if (!lesson) {
     sendJson(res, 404, {
-      error: "Scenario not found. Generate a new conversation before opening voice mode."
+      error: "Сценарий не найден. Создайте новый сценарий перед началом голосовой тренировки."
     });
     return;
   }
 
   const offerSdp = (await readRequestBody(req, sdpLimitBytes)).toString("utf8");
   if (!offerSdp.includes("v=0")) {
-    sendJson(res, 400, { error: "Expected an SDP offer body." });
+    sendJson(res, 400, { error: "Ожидается SDP-offer для голосовой тренировки." });
     return;
   }
 
@@ -342,7 +342,7 @@ async function handleRealtimeSession(req, res, scenarioId) {
       `Voice session creation failed with ${response.status}: ${safeErrorText(responseText)}`
     );
     sendJson(res, response.status, {
-      error: "Failed to create voice session.",
+      error: "Не удалось запустить голосовую тренировку.",
       detail: safeErrorText(responseText)
     });
     return;
@@ -442,7 +442,7 @@ async function generateScenario(knownWords) {
     raw: await response.text()
   }));
   if (!response.ok) {
-    throw new Error(`Scenario generation failed: ${safeErrorText(JSON.stringify(data))}`);
+    throw new Error(`Не удалось создать сценарий: ${safeErrorText(JSON.stringify(data))}`);
   }
 
   const text = extractResponseText(data);
@@ -542,7 +542,7 @@ async function importWordsWithSpikapotam(text, knownWords) {
     raw: await response.text()
   }));
   if (!response.ok) {
-    throw new Error(`Spikapotam word import failed: ${safeErrorText(JSON.stringify(data))}`);
+    throw new Error(`Не удалось добавить слова: ${safeErrorText(JSON.stringify(data))}`);
   }
 
   const parsed = JSON.parse(extractResponseText(data));
@@ -592,7 +592,7 @@ async function translateWithSpikapotam(text) {
     raw: await response.text()
   }));
   if (!response.ok) {
-    throw new Error(`Spikapotam translation failed: ${safeErrorText(JSON.stringify(data))}`);
+    throw new Error(`Не удалось перевести текст: ${safeErrorText(JSON.stringify(data))}`);
   }
 
   return extractResponseText(data).trim();
@@ -603,13 +603,13 @@ function buildRealtimeInstructions(scenario, knownWords) {
   const targetWords = scenario.targetWords.join(", ");
 
   return [
-    "Ты строгий голосовой преподаватель греческого языка для русскоязычного ученика.",
+    "Ты строгий голосовой преподаватель греческого языка для русскоязычного пользователя.",
     "",
     "Главное правило словаря:",
     `- Говори по-гречески только словами, которые есть в словаре пользователя: ${allowedWords}`,
     "- Не произноси и не пиши греческие слова вне словаря пользователя.",
     "- Если мысль требует неизвестное слово, упрости фразу или задай более простой вопрос.",
-    "- Ученик может отвечать как умеет. Новые греческие слова ученика не считай ошибкой только из-за новизны.",
+    "- Пользователь может отвечать как умеет. Новые греческие слова пользователя не считай ошибкой только из-за новизны.",
     "",
     "Режим ответа:",
     "- Голосом говори только по-гречески.",
@@ -618,20 +618,20 @@ function buildRealtimeInstructions(scenario, knownWords) {
     "- Для текстовой модальности пиши только по-русски: компактные исправления и объяснения.",
     "",
     "Тон проверки:",
-    "- Относись критично к правильности речи ученика.",
+    "- Относись критично к правильности речи пользователя.",
     "- Исправляй грамматику, выбор слова, порядок слов и согласование.",
     "- Не хвали без причины. Если ошибок нет, коротко скажи: Нормально.",
     "",
     "Формат русской текстовой подсказки:",
-    "Испр.: ... | Лучше: ... | Почему: ...",
+    "Исправление: ... | Лучше: ... | Причина: ...",
     "Пиши в одну короткую строку.",
     "",
-    "Сценарий этого разговора:",
+    "Сценарий тренировки:",
     `- Тема: ${scenario.topicTitle}`,
     `- Ситуация: ${scenario.topicBrief}`,
-    `- Персонаж: ${scenario.characterName}, ${scenario.characterRole}`,
+    `- Собеседник: ${scenario.characterName}, ${scenario.characterRole}`,
     `- Характер: ${scenario.characterPersonality}`,
-    `- Задача ученика: ${scenario.learnerMission}`,
+    `- Задание пользователя: ${scenario.learnerMission}`,
     `- Целевые слова: ${targetWords}`,
     `- Первая греческая реплика: ${scenario.starterGreek}`
   ].join("\n");
@@ -730,7 +730,7 @@ async function readRequestBody(req, limitBytes) {
   for await (const chunk of req) {
     total += chunk.length;
     if (total > limitBytes) {
-      throw new Error("Request body is too large.");
+      throw new Error("Слишком большой запрос.");
     }
     chunks.push(chunk);
   }
@@ -752,7 +752,7 @@ async function serveStatic(req, res, pathname) {
   const filePath = path.normalize(path.join(publicDir, decodedPath));
 
   if (!filePath.startsWith(publicDir)) {
-    sendJson(res, 403, { error: "Forbidden" });
+    sendJson(res, 403, { error: "Доступ запрещён." });
     return;
   }
 
@@ -767,7 +767,7 @@ async function serveStatic(req, res, pathname) {
     else res.end();
   } catch (error) {
     if (error?.code === "ENOENT" || error?.code === "EISDIR") {
-      sendJson(res, 404, { error: "Not found" });
+      sendJson(res, 404, { error: "Ресурс не найден." });
       return;
     }
     throw error;
