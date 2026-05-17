@@ -32,9 +32,14 @@ WORD_IMPORT_MAX_OUTPUT_TOKENS=2400
 TRANSLATION_MODEL=gpt-5.4-mini
 TRANSLATION_REASONING_EFFORT=none
 TRANSLATION_MAX_OUTPUT_TOKENS=160
+REALTIME_FEMALE_VOICE=marin
+REALTIME_MALE_VOICE=cedar
 ```
 
 API key используется только сервером. Браузер не получает ключ.
+
+При создании сценария Spikapotam выбирает пол собеседника. Голосовая тренировка берёт
+`REALTIME_FEMALE_VOICE` для женского собеседника и `REALTIME_MALE_VOICE` для мужского.
 
 ## Активный словарь
 

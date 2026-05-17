@@ -217,7 +217,16 @@ async function createScenario(options = {}) {
     renderScenario(result.scenario);
     addFeedback(
       "Сценарий",
-      `${result.scenario.topicTitle}\nСобеседник: ${result.scenario.characterName}, ${result.scenario.characterRole}`
+      [
+        result.scenario.topicTitle,
+        `Собеседник: ${result.scenario.characterName}, ${result.scenario.characterRole}`,
+        formatCharacterGender(result.scenario.characterGender)
+          ? `Пол: ${formatCharacterGender(result.scenario.characterGender)}`
+          : "",
+        result.scenario.characterVoice ? `Голос: ${result.scenario.characterVoice}` : ""
+      ]
+        .filter(Boolean)
+        .join("\n")
     );
     return true;
   } catch (error) {
@@ -230,8 +239,16 @@ async function createScenario(options = {}) {
 }
 
 function renderScenario(scenario) {
+  const characterGender = formatCharacterGender(scenario.characterGender);
   els.characterName.textContent = scenario.characterName;
-  els.characterRole.textContent = `${scenario.characterRole}. ${scenario.characterPersonality}`;
+  els.characterRole.textContent = [
+    scenario.characterRole,
+    characterGender ? `Пол: ${characterGender}` : "",
+    scenario.characterVoice ? `Голос: ${scenario.characterVoice}` : "",
+    scenario.characterPersonality
+  ]
+    .filter(Boolean)
+    .join(". ");
   els.topicTitle.textContent = scenario.topicTitle;
   els.learnerMission.textContent = scenario.learnerMission;
   els.targetWordsList.replaceChildren(
@@ -244,6 +261,19 @@ function renderScenario(scenario) {
   renderLearnerChecklist(scenario.conversationPlan);
   els.userTranscript.textContent = EMPTY_TRANSCRIPT;
   setAssistantTranscript(scenario.starterGreek || EMPTY_TRANSCRIPT, { prefetch: true });
+}
+
+function formatCharacterGender(gender) {
+  const normalized = String(gender || "")
+    .trim()
+    .toLocaleLowerCase("ru-RU");
+  if (["женский", "женщина", "female", "woman", "feminine", "f"].includes(normalized)) {
+    return "женский";
+  }
+  if (["мужской", "мужчина", "male", "man", "masculine", "m"].includes(normalized)) {
+    return "мужской";
+  }
+  return "";
 }
 
 function resetPlanProgress(scenario) {
@@ -424,10 +454,16 @@ function sendInitialGreeting() {
       instructions: [
         "Начни тренировку в заданной роли.",
         "Это первый шаг строгого плана разговора. Задай стартовый вопрос и жди ответа ученика.",
+        formatCharacterGender(scenario.characterGender)
+          ? `Пол собеседника: ${formatCharacterGender(scenario.characterGender)}.`
+          : "",
+        scenario.characterVoice ? `Голос собеседника уже выбран сервером: ${scenario.characterVoice}.` : "",
         "Произнеси только одну короткую греческую реплику.",
         `Используй эту первую реплику, если она естественна: ${scenario.starterGreek}`,
         "Не произноси русский текст."
-      ].join("\n")
+      ]
+        .filter(Boolean)
+        .join("\n")
     }
   });
 }
@@ -635,8 +671,14 @@ function requestGreekReply() {
               "Контекст сцены:",
               `Тема: ${scenario.topicTitle}`,
               `Собеседник: ${scenario.characterName}, ${scenario.characterRole}`,
+              formatCharacterGender(scenario.characterGender)
+                ? `Пол собеседника: ${formatCharacterGender(scenario.characterGender)}`
+                : "",
+              scenario.characterVoice ? `Голос собеседника: ${scenario.characterVoice}` : "",
               `Задание пользователя: ${scenario.learnerMission}`
-            ].join("\n")
+            ]
+              .filter(Boolean)
+              .join("\n")
           : "",
         planLines ? `Строгий план разговора:\n${planLines}` : "",
         currentStepContext,
@@ -691,6 +733,10 @@ function buildRealtimeInstructions() {
       ? [
           `Тема: ${scenario.topicTitle}`,
           `Собеседник: ${scenario.characterName}, ${scenario.characterRole}`,
+          formatCharacterGender(scenario.characterGender)
+            ? `Пол собеседника: ${formatCharacterGender(scenario.characterGender)}`
+            : "",
+          scenario.characterVoice ? `Голос собеседника: ${scenario.characterVoice}` : "",
           `Характер: ${scenario.characterPersonality}`,
           `Задание пользователя: ${scenario.learnerMission}`,
           `Целевые слова: ${targetWords}`,

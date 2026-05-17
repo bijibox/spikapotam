@@ -28,7 +28,11 @@ const TRANSLATION_MAX_OUTPUT_TOKENS =
 const REALTIME_MODEL = process.env.REALTIME_MODEL || "gpt-realtime-2";
 const REALTIME_TRANSCRIPTION_MODEL =
   process.env.REALTIME_TRANSCRIPTION_MODEL || "gpt-realtime-whisper";
-const REALTIME_VOICE = process.env.REALTIME_VOICE || "marin";
+const REALTIME_DEFAULT_VOICE = process.env.REALTIME_VOICE || "marin";
+const REALTIME_VOICE_BY_GENDER = {
+  female: process.env.REALTIME_FEMALE_VOICE || REALTIME_DEFAULT_VOICE,
+  male: process.env.REALTIME_MALE_VOICE || "cedar"
+};
 const SAFETY_IDENTIFIER =
   process.env.OPENAI_SAFETY_IDENTIFIER ||
   crypto.createHash("sha256").update("spikapotam-local-user").digest("hex");
@@ -410,6 +414,9 @@ async function handleRealtimeSession(req, res, scenarioId) {
     return;
   }
 
+  const realtimeVoice = selectRealtimeVoice(lesson.scenario);
+  lesson.scenario.characterVoice = realtimeVoice;
+
   const sessionConfig = {
     type: "realtime",
     model: REALTIME_MODEL,
@@ -428,7 +435,7 @@ async function handleRealtimeSession(req, res, scenarioId) {
         }
       },
       output: {
-        voice: REALTIME_VOICE
+        voice: realtimeVoice
       }
     },
     reasoning: {
@@ -478,6 +485,7 @@ async function generateScenario(knownWords) {
       "topicBrief",
       "characterName",
       "characterRole",
+      "characterGender",
       "characterPersonality",
       "learnerMission",
       "starterGreek",
@@ -490,6 +498,10 @@ async function generateScenario(knownWords) {
       topicBrief: { type: "string" },
       characterName: { type: "string" },
       characterRole: { type: "string" },
+      characterGender: {
+        type: "string",
+        enum: ["женский", "мужской"]
+      },
       characterPersonality: { type: "string" },
       learnerMission: { type: "string" },
       starterGreek: { type: "string" },
@@ -535,6 +547,7 @@ async function generateScenario(knownWords) {
     "The scenario must be random and concrete: choose a fresh everyday topic and a distinct fictional character.",
     "All fields except starterGreek, conversationPlan assistantQuestionGreek, and targetWords must be written in Russian.",
     "topicBrief must describe only the setting and practical situation. Do not put behavior rules or prompt instructions into topicBrief.",
+    "characterGender must be exactly женский or мужской and must match the fictional character's name, role, and personality.",
     "Never instruct the character to speak Russian in any scenario field. The character's spoken replies are always Greek.",
     "starterGreek must be a short natural Greek opening line.",
     "Create conversationPlan as a strict ordered plan that both speakers should follow.",
@@ -593,6 +606,8 @@ async function generateScenario(knownWords) {
   const text = extractResponseText(data);
   const scenario = JSON.parse(text);
   const allowed = new Set(knownWords.map((word) => normalizeGreekWord(word.greek)));
+  scenario.characterGender = normalizeCharacterGender(scenario.characterGender);
+  scenario.characterVoice = selectRealtimeVoice(scenario);
   scenario.topicBrief = cleanScenarioBrief(scenario.topicBrief, scenario.topicTitle);
   scenario.conversationPlan = normalizeConversationPlan(scenario, knownWords);
   if (scenario.conversationPlan.length) {
@@ -615,6 +630,28 @@ async function generateScenario(knownWords) {
   }
 
   return scenario;
+}
+
+function selectRealtimeVoice(scenario) {
+  const genderKey = getCharacterGenderKey(scenario?.characterGender);
+  return REALTIME_VOICE_BY_GENDER[genderKey] || REALTIME_DEFAULT_VOICE;
+}
+
+function getCharacterGenderKey(value) {
+  return normalizeCharacterGender(value) === "мужской" ? "male" : "female";
+}
+
+function normalizeCharacterGender(value) {
+  const text = String(value || "")
+    .trim()
+    .toLocaleLowerCase("ru-RU");
+  if (["мужской", "мужчина", "male", "man", "masculine", "m"].includes(text)) {
+    return "мужской";
+  }
+  if (["женский", "женщина", "female", "woman", "feminine", "f"].includes(text)) {
+    return "женский";
+  }
+  return "женский";
 }
 
 function cleanScenarioBrief(topicBrief, topicTitle) {
@@ -854,6 +891,8 @@ function buildRealtimeInstructions(scenario, knownWords) {
   const allowedWords = knownWords.map((word) => word.greek).join(", ");
   const targetWords = scenario.targetWords.join(", ");
   const planLines = formatConversationPlan(scenario.conversationPlan);
+  const characterGender = normalizeCharacterGender(scenario.characterGender);
+  const characterVoice = selectRealtimeVoice(scenario);
 
   return [
     "Ты строгий голосовой преподаватель греческого языка для русскоязычного пользователя.",
@@ -867,6 +906,7 @@ function buildRealtimeInstructions(scenario, knownWords) {
     "Режим ответа:",
     "- Голосом говори только по-гречески.",
     "- Греческие голосовые ответы должны быть короткими: обычно один вопрос или одна реплика.",
+    "- Держи манеру речи собеседника в соответствии с его полом, ролью и характером.",
     "- Если отвечаешь на побочный вопрос ученика, можно сказать короткий ответ и сразу повторить текущий вопрос.",
     "- Не произноси русские исправления голосом.",
     "- Для текстовой модальности пиши только по-русски: разбор речи ученика полными формулировками.",
@@ -897,6 +937,8 @@ function buildRealtimeInstructions(scenario, knownWords) {
     "Сценарий тренировки:",
     `- Тема: ${scenario.topicTitle}`,
     `- Собеседник: ${scenario.characterName}, ${scenario.characterRole}`,
+    `- Пол собеседника: ${characterGender}`,
+    `- Голос собеседника: ${characterVoice}`,
     `- Характер: ${scenario.characterPersonality}`,
     `- Задание пользователя: ${scenario.learnerMission}`,
     `- Целевые слова: ${targetWords}`,
