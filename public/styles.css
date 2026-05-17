@@ -647,6 +647,10 @@ textarea:focus-visible {
   overflow-wrap: anywhere;
 }
 
+.word-chip .word-meta {
+  font-size: 12px;
+}
+
 .word-chip button {
   width: 30px;
   height: 30px;

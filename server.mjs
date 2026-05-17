@@ -17,6 +17,10 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY || "";
 const OPENAI_BASE_URL = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
 const SCENARIO_MODEL = process.env.SCENARIO_MODEL || "gpt-5.5";
 const SCENARIO_REASONING_EFFORT = process.env.SCENARIO_REASONING_EFFORT || "medium";
+const WORD_IMPORT_MODEL = process.env.WORD_IMPORT_MODEL || "gpt-5.4-mini";
+const WORD_IMPORT_REASONING_EFFORT = process.env.WORD_IMPORT_REASONING_EFFORT || "none";
+const WORD_IMPORT_MAX_OUTPUT_TOKENS =
+  Number.parseInt(process.env.WORD_IMPORT_MAX_OUTPUT_TOKENS || "2400", 10) || 2400;
 const REALTIME_MODEL = process.env.REALTIME_MODEL || "gpt-realtime-2";
 const REALTIME_TRANSCRIPTION_MODEL =
   process.env.REALTIME_TRANSCRIPTION_MODEL || "gpt-realtime-whisper";
@@ -29,6 +33,7 @@ const jsonLimitBytes = 256 * 1024;
 const sdpLimitBytes = 2 * 1024 * 1024;
 const scenarioTtlMs = 90 * 60 * 1000;
 const scenarioStore = new Map();
+let dictionaryMutationQueue = Promise.resolve();
 
 const mimeTypes = new Map([
   [".html", "text/html; charset=utf-8"],
@@ -79,6 +84,11 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && url.pathname === "/api/words/import") {
       await handleWordImport(req, res);
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/words/spoken") {
+      await handleWordSpoken(req, res);
       return;
     }
 
@@ -155,20 +165,36 @@ async function writeDictionary(words) {
   await fs.writeFile(dictionaryPath, `${JSON.stringify(normalizedWords, null, 2)}\n`, "utf8");
 }
 
+async function mutateDictionary(mutator) {
+  const mutation = dictionaryMutationQueue.then(async () => {
+    const words = await readDictionary();
+    const result = await mutator(words);
+    const nextWords = normalizeKnownWords(result?.words || words);
+    await writeDictionary(nextWords);
+    return { ...result, words: nextWords };
+  });
+  dictionaryMutationQueue = mutation.catch(() => {});
+  return mutation;
+}
+
 function mergeDictionaryWords(existingWords, importedWords) {
   const words = normalizeKnownWords(existingWords);
   const seen = new Set(words.map((word) => normalizeGreekWord(word.greek)));
   const added = [];
+  const baseTime = Date.now();
 
   for (const word of normalizeKnownWords(importedWords)) {
     const key = normalizeGreekWord(word.greek);
     if (!key || seen.has(key)) continue;
     seen.add(key);
-    words.unshift(word);
-    added.push(word);
+    added.push({
+      ...word,
+      addedAt: new Date(baseTime - added.length * 1000).toISOString(),
+      spokenCount: normalizeNonNegativeInteger(word.spokenCount)
+    });
   }
 
-  return { added, words };
+  return { added, words: [...added, ...words] };
 }
 
 async function handleScenario(req, res) {
@@ -292,14 +318,31 @@ async function handleWordImport(req, res) {
   }
 
   const importedWords = await importWordsWithSpikapotam(text, knownWords);
-  const { added, words } = mergeDictionaryWords(knownWords, importedWords);
-  await writeDictionary(words);
+  const { added, words } = await mutateDictionary((currentWords) =>
+    mergeDictionaryWords(currentWords, importedWords)
+  );
 
   sendJson(res, 200, {
     source: { assistant: "Spikapotam" },
     added,
     words
   });
+}
+
+async function handleWordSpoken(req, res) {
+  const body = await readJson(req, jsonLimitBytes);
+  const transcript = String(body.transcript || body.text || "").trim();
+
+  if (!transcript) {
+    sendJson(res, 200, { updated: [], words: await readDictionary() });
+    return;
+  }
+
+  const result = await mutateDictionary((currentWords) =>
+    incrementSpokenWordCounts(currentWords, transcript)
+  );
+
+  sendJson(res, 200, result);
 }
 
 async function handleWordRemove(req, res) {
@@ -310,9 +353,9 @@ async function handleWordRemove(req, res) {
     return;
   }
 
-  const words = await readDictionary();
-  const nextWords = words.filter((word) => normalizeGreekWord(word.greek) !== key);
-  await writeDictionary(nextWords);
+  const { words: nextWords } = await mutateDictionary((words) => ({
+    words: words.filter((word) => normalizeGreekWord(word.greek) !== key)
+  }));
 
   sendJson(res, 200, { words: nextWords });
 }
@@ -709,15 +752,10 @@ async function importWordsWithSpikapotam(text, knownWords) {
     text
   ].join("\n");
 
-  const response = await fetch(`${OPENAI_BASE_URL}/responses`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      model: SCENARIO_MODEL,
-      reasoning: { effort: SCENARIO_REASONING_EFFORT },
+  const payload = withOptionalReasoning(
+    {
+      model: WORD_IMPORT_MODEL,
+      max_output_tokens: WORD_IMPORT_MAX_OUTPUT_TOKENS,
       input: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt }
@@ -730,7 +768,17 @@ async function importWordsWithSpikapotam(text, knownWords) {
           schema
         }
       }
-    })
+    },
+    WORD_IMPORT_REASONING_EFFORT
+  );
+
+  const response = await fetch(`${OPENAI_BASE_URL}/responses`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${OPENAI_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(payload)
   });
 
   const data = await response.json().catch(async () => ({
@@ -997,6 +1045,7 @@ function normalizeKnownWords(input) {
   if (!Array.isArray(input)) return [];
   const seen = new Set();
   const words = [];
+  const baseTime = Date.now();
 
   for (const item of input) {
     const greek = String(item?.greek || item?.el || item?.word || item || "")
@@ -1009,11 +1058,92 @@ function normalizeKnownWords(input) {
     words.push({
       greek,
       russian: String(item?.russian || item?.ru || item?.translation || "").trim(),
-      tag: String(item?.tag || item?.type || "").trim()
+      tag: String(item?.tag || item?.type || "").trim(),
+      addedAt:
+        normalizeDateString(item?.addedAt || item?.createdAt) ||
+        new Date(baseTime - words.length * 1000).toISOString(),
+      spokenCount: normalizeNonNegativeInteger(
+        item?.spokenCount ?? item?.saidCount ?? item?.timesSaid ?? item?.usageCount
+      )
     });
   }
 
   return words.slice(0, 240);
+}
+
+function incrementSpokenWordCounts(words, transcript) {
+  const normalizedWords = normalizeKnownWords(words);
+  const transcriptTokens = getNormalizedGreekTokens(transcript);
+  const updated = [];
+
+  if (!transcriptTokens.length) {
+    return { updated, words: normalizedWords };
+  }
+
+  const nextWords = normalizedWords.map((word) => {
+    const wordTokens = getNormalizedGreekTokens(word.greek);
+    const increment = countTokenSequence(transcriptTokens, wordTokens);
+    if (!increment) return word;
+
+    const spokenCount = normalizeNonNegativeInteger(word.spokenCount) + increment;
+    updated.push({
+      greek: word.greek,
+      increment,
+      spokenCount
+    });
+    return { ...word, spokenCount };
+  });
+
+  return { updated, words: nextWords };
+}
+
+function getNormalizedGreekTokens(text) {
+  return (String(text).match(/[\u0370-\u03ff\u1f00-\u1fff]+/giu) || [])
+    .map((token) => normalizeGreekWord(token))
+    .filter(Boolean);
+}
+
+function countTokenSequence(tokens, sequence) {
+  if (!sequence.length || sequence.length > tokens.length) return 0;
+  let count = 0;
+
+  for (let index = 0; index <= tokens.length - sequence.length; index += 1) {
+    let matches = true;
+    for (let offset = 0; offset < sequence.length; offset += 1) {
+      if (tokens[index + offset] !== sequence[offset]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) count += 1;
+  }
+
+  return count;
+}
+
+function normalizeDateString(value) {
+  const time = Date.parse(value);
+  if (!Number.isFinite(time)) return "";
+  return new Date(time).toISOString();
+}
+
+function normalizeNonNegativeInteger(value) {
+  const number = Number.parseInt(value, 10);
+  if (!Number.isFinite(number) || number < 0) return 0;
+  return number;
+}
+
+function withOptionalReasoning(payload, effort) {
+  const normalizedEffort = String(effort || "").trim().toLowerCase();
+  if (["off", "false", "disabled", "no", "0"].includes(normalizedEffort)) {
+    return payload;
+  }
+  return {
+    ...payload,
+    reasoning: {
+      effort: normalizedEffort || "none"
+    }
+  };
 }
 
 function cleanupScenarioStore() {
