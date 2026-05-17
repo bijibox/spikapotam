@@ -32,14 +32,19 @@ const COPY = {
     addWords: "Добавить слова",
     startPractice: "Начать",
     showTranslation: "Перевод",
-    hideTranslation: "Скрыть перевод"
+    hideTranslation: "Скрыть перевод",
+    showMeaning: "Что это значит",
+    showSuggestedReply: "Что сказать?",
+    showGreekReply: "Перевод",
+    hideHint: "Скрыть"
   },
   status: {
     inactive: "Ожидает запуска",
     connecting: "Подключение",
     live: "Идёт тренировка",
     listening: "Слушает",
-    processing: "Обрабатывает"
+    processing: "Обрабатывает",
+    completed: "Сценарий завершён"
   }
 };
 
@@ -66,6 +71,7 @@ const state = {
   realtimeResponseQueue: [],
   realtimeResponseTimer: null,
   responseMeta: new Map(),
+  pendingResponseMetadata: [],
   journalEntries: new Map(),
   audioEntries: new Map(),
   audioTranscriptBuffers: new Map(),
@@ -79,7 +85,10 @@ const state = {
   assistantTranslationText: "",
   assistantTranslationPending: null,
   assistantTranslationFailed: false,
-  translationCache: new Map()
+  translationCache: new Map(),
+  assistantHelpCache: new Map(),
+  scenarioFinished: false,
+  finalReplyRequested: false
 };
 
 init();
@@ -97,12 +106,15 @@ function bindEvents() {
   els.clearFeedbackButton.addEventListener("click", () => {
     if (isModelBusy()) return;
     els.feedbackList.replaceChildren();
+    state.responseMeta.clear();
+    state.pendingResponseMetadata = [];
     state.journalEntries.clear();
     state.audioEntries.clear();
     state.audioTranscriptBuffers.clear();
     state.reviewEntries.clear();
     state.pendingReviewEntryIds = [];
     state.translationCache.clear();
+    state.assistantHelpCache.clear();
   });
   els.resetWordsButton.addEventListener("click", () => loadDictionary());
   els.addWordButton.addEventListener("click", addWordsFromImport);
@@ -171,12 +183,19 @@ function syncControls() {
 
   updateAssistantTranslationButton(modelBusy);
   syncJournalTranslationButtons(modelBusy);
+  syncJournalHelpButtons(modelBusy);
   syncWordRemoveButtons(modelBusy);
 }
 
 function syncJournalTranslationButtons(modelBusy = isModelBusy()) {
   for (const entry of state.journalEntries.values()) {
     updateJournalTranslationButton(entry, modelBusy);
+  }
+}
+
+function syncJournalHelpButtons(modelBusy = isModelBusy()) {
+  for (const entry of state.journalEntries.values()) {
+    updateJournalHelpButton(entry, modelBusy);
   }
 }
 
@@ -282,6 +301,8 @@ function resetPlanProgress(scenario) {
   state.planStepStatuses = steps.map(() => "pending");
   state.lastPlanProgress = null;
   state.planProgressSerial += 1;
+  state.scenarioFinished = false;
+  state.finalReplyRequested = false;
 }
 
 function renderLearnerChecklist(plan) {
@@ -345,6 +366,10 @@ async function startRealtime() {
       syncControls();
       return;
     }
+  }
+
+  if (state.scenarioFinished) {
+    resetPlanProgress(state.scenario.scenario);
   }
 
   try {
@@ -432,6 +457,7 @@ function stopRealtime() {
   state.pc = null;
   state.localStream = null;
   state.pendingReviewEntryIds = [];
+  state.finalReplyRequested = false;
   els.voiceState.textContent = COPY.status.inactive;
   els.voiceOrbit.classList.remove("is-live");
   syncControls();
@@ -478,10 +504,12 @@ function handleRealtimeMessage(message) {
 
   if (event.type === "response.created" && event.response?.id) {
     markRealtimeResponseCreated(event.response.id);
-    const metadata = { ...(event.response.metadata || {}) };
+    const queuedMetadata = state.pendingResponseMetadata.shift() || {};
+    const metadata = { ...queuedMetadata, ...(event.response.metadata || {}) };
     if (
       !metadata.journalEntryId &&
       metadata.kind !== "greek_reply" &&
+      metadata.kind !== "final_reply" &&
       responseLooksLikeTextReview(event.response)
     ) {
       metadata.journalEntryId = state.pendingReviewEntryIds.shift();
@@ -491,11 +519,11 @@ function handleRealtimeMessage(message) {
     state.responseMeta.set(event.response.id, metadata);
   }
 
-  if (event.type === "input_audio_buffer.speech_started") {
+  if (event.type === "input_audio_buffer.speech_started" && !state.scenarioFinished) {
     els.voiceState.textContent = COPY.status.listening;
   }
 
-  if (event.type === "input_audio_buffer.speech_stopped") {
+  if (event.type === "input_audio_buffer.speech_stopped" && !state.scenarioFinished) {
     els.voiceState.textContent = COPY.status.processing;
   }
 
@@ -519,13 +547,21 @@ function handleRealtimeMessage(message) {
     event.type === "response.audio_transcript.done"
   ) {
     finishAssistantTranscript(event);
-    els.voiceState.textContent = COPY.status.live;
+    if (!state.scenarioFinished && !state.finalReplyRequested) {
+      els.voiceState.textContent = COPY.status.live;
+    }
   }
 
   if (event.type === "response.done") {
+    const responseId = event.response?.id || "";
+    const metadata = getResponseMetadata(event.response);
     captureResponseDone(event);
-    finishRealtimeResponse(event.response?.id || "");
-    els.voiceState.textContent = COPY.status.live;
+    finishRealtimeResponse(responseId);
+    if (metadata.kind === "final_reply") {
+      markScenarioFinished();
+    } else if (!state.scenarioFinished && !state.finalReplyRequested) {
+      els.voiceState.textContent = COPY.status.live;
+    }
   }
 
   if (event.type === "error") {
@@ -539,7 +575,14 @@ async function handleUserTranscript(transcript) {
   if (!value) {
     els.userTranscript.textContent = EMPTY_TRANSCRIPT;
     addFeedback("Речь не распознана", "Повторите фразу ещё раз.", "warning");
-    requestGreekReply();
+    return;
+  }
+  if (state.scenarioFinished) {
+    addFeedback("Сценарий завершён", "Создайте новый сценарий, чтобы продолжить практику.", "warning");
+    return;
+  }
+  if (state.finalReplyRequested) {
+    addFeedback("Сценарий завершается", "Дождитесь финальной реплики собеседника.", "warning");
     return;
   }
   const entry = addSpeechEntry("learner", value);
@@ -555,7 +598,11 @@ async function handleUserTranscript(transcript) {
     );
   }
   requestCorrection(transcript, queued, entry.id);
-  await updatePlanProgressFromLearner(transcript, entry.id);
+  const progress = await updatePlanProgressFromLearner(transcript, entry.id);
+  if (isScenarioCompleteProgress(progress)) {
+    requestFinalReply();
+    return;
+  }
   requestGreekReply();
 }
 
@@ -578,11 +625,13 @@ async function updatePlanProgressFromLearner(transcript, journalEntryId) {
     );
     if (serial !== state.planProgressSerial) return;
     applyPlanProgress(progress);
+    return progress;
   } catch (error) {
     if (serial === state.planProgressSerial && journalEntryId) {
       setJournalNote(journalEntryId, `План не обновлён: ${error.message}`, "warning");
     }
   }
+  return null;
 }
 
 function applyPlanProgress(progress) {
@@ -603,6 +652,16 @@ function applyPlanProgress(progress) {
 
   state.planStepIndex = nextStepIndex;
   renderLearnerChecklist(plan);
+}
+
+function isScenarioCompleteProgress(progress) {
+  const plan = state.scenario?.scenario?.conversationPlan;
+  return Boolean(
+    progress &&
+      Array.isArray(plan) &&
+      plan.length &&
+      clampNumber(progress.nextStepIndex, 0, plan.length) >= plan.length
+  );
 }
 
 function requestCorrection(transcript, queuedWords, journalEntryId) {
@@ -639,13 +698,15 @@ function requestCorrection(transcript, queuedWords, journalEntryId) {
 
 function requestGreekReply() {
   const scenario = state.scenario?.scenario;
+  if (state.scenarioFinished || state.finalReplyRequested) return false;
+  if (isCurrentScenarioComplete()) return requestFinalReply();
   const allowedWords = state.words.map((word) => word.greek).join(", ");
   const targetWords = scenario?.targetWords?.join(", ") || "";
   const planLines = formatConversationPlan(scenario?.conversationPlan);
   const currentStepContext = formatCurrentPlanStep(scenario?.conversationPlan);
   const lastProgressContext = formatLastPlanProgress();
   const recentDialogue = buildRecentDialogueContext();
-  sendRealtimeEvent({
+  return sendRealtimeEvent({
     type: "response.create",
     response: {
       metadata: { kind: "greek_reply" },
@@ -690,6 +751,55 @@ function requestGreekReply() {
         .join("\n")
     }
   });
+}
+
+function requestFinalReply() {
+  const scenario = state.scenario?.scenario;
+  if (!scenario || state.scenarioFinished || state.finalReplyRequested) return false;
+
+  const allowedWords = state.words.map((word) => word.greek).join(", ");
+  const recentDialogue = buildRecentDialogueContext();
+  state.finalReplyRequested = true;
+  els.voiceState.textContent = COPY.status.processing;
+  const sent = sendRealtimeEvent({
+    type: "response.create",
+    response: {
+      metadata: { kind: "final_reply" },
+      output_modalities: ["audio"],
+      instructions: [
+        "Сценарий завершён.",
+        "Скажи голосом только одну короткую финальную греческую фразу благодарности или прощания.",
+        "Не задавай новый вопрос.",
+        "Не повторяй текущий или предыдущий вопрос.",
+        "Не начинай сцену заново.",
+        "Используй только слова из текущего словаря пользователя.",
+        `Текущий словарь пользователя: ${allowedWords}`,
+        `Тема: ${scenario.topicTitle}`,
+        recentDialogue ? `Последние реплики:\n${recentDialogue}` : "",
+        "Не произноси русский текст."
+      ]
+        .filter(Boolean)
+        .join("\n")
+    }
+  });
+
+  if (!sent) {
+    state.finalReplyRequested = false;
+    els.voiceState.textContent = hasRealtimeSession() ? COPY.status.live : COPY.status.inactive;
+  }
+  return sent;
+}
+
+function isCurrentScenarioComplete() {
+  const plan = state.scenario?.scenario?.conversationPlan;
+  return Array.isArray(plan) && plan.length > 0 && state.planStepIndex >= plan.length;
+}
+
+function markScenarioFinished() {
+  state.scenarioFinished = true;
+  state.finalReplyRequested = false;
+  els.voiceState.textContent = COPY.status.completed;
+  syncControls();
 }
 
 function syncRealtimeVocabulary() {
@@ -827,6 +937,7 @@ function flushRealtimeResponseQueue() {
 
   try {
     state.dc.send(JSON.stringify(next.event));
+    state.pendingResponseMetadata.push({ ...(next.event.response?.metadata || {}) });
     if (next.onSend) next.onSend();
   } catch (error) {
     clearRealtimeResponseTimer();
@@ -859,6 +970,7 @@ function finishRealtimeResponse(responseId = "") {
 function handleRealtimeError(event) {
   const message = event.error?.message || JSON.stringify(event.error);
   addFeedback("Голосовая тренировка", message, "error");
+  state.finalReplyRequested = false;
   if (!/active response in progress/i.test(message)) {
     finishRealtimeResponse();
   }
@@ -887,6 +999,8 @@ function resetRealtimeResponseState() {
   state.realtimeResponseInFlight = false;
   state.activeRealtimeResponseId = "";
   state.realtimeResponseQueue = [];
+  state.pendingResponseMetadata = [];
+  state.responseMeta.clear();
   syncControls();
 }
 
@@ -899,9 +1013,10 @@ function captureResponseDone(event) {
         appendLearnerReview(responseId, content.text, { final: true });
       }
       if (content.type?.includes("audio") && content.transcript) {
-        const audioEntryKey = state.audioEntries.has(responseId) ? responseId : outputId;
-        const entry = ensureAssistantJournalEntry(audioEntryKey);
+        const keys = uniqueStrings([responseId, outputId]);
+        let entry = ensureAssistantJournalEntry(keys);
         updateJournalEntryText(entry.id, content.transcript);
+        entry = dedupeAssistantJournalEntry(entry);
         setAssistantTranscript(content.transcript, { prefetch: true });
         validateAssistantWords(content.transcript, entry.id);
         prefetchJournalTranslation(entry);
@@ -1036,36 +1151,49 @@ function hasAssistantText(text) {
 }
 
 function appendAssistantTranscriptDelta(event) {
-  const responseId = getRealtimeResponseId(event, "assistant-audio-current");
-  const entry = ensureAssistantJournalEntry(responseId);
-  const nextText = `${state.audioTranscriptBuffers.get(responseId) || ""}${event.delta || ""}`;
-  state.audioTranscriptBuffers.set(responseId, nextText);
+  const keys = getRealtimeAudioKeys(event, "assistant-audio-current");
+  const bufferKey = keys[0];
+  const entry = ensureAssistantJournalEntry(keys);
+  const nextText = `${state.audioTranscriptBuffers.get(bufferKey) || ""}${event.delta || ""}`;
+  state.audioTranscriptBuffers.set(bufferKey, nextText);
   updateJournalEntryText(entry.id, nextText);
   setAssistantTranscript(nextText);
 }
 
 function finishAssistantTranscript(event) {
-  const responseId = getRealtimeResponseId(event, "assistant-audio-current");
-  const entry = ensureAssistantJournalEntry(responseId);
-  const transcript = event.transcript || state.audioTranscriptBuffers.get(responseId) || "";
+  const keys = getRealtimeAudioKeys(event, "assistant-audio-current");
+  const bufferKey = keys[0];
+  let entry = ensureAssistantJournalEntry(keys);
+  const transcript = event.transcript || state.audioTranscriptBuffers.get(bufferKey) || "";
   updateJournalEntryText(entry.id, transcript);
+  entry = dedupeAssistantJournalEntry(entry);
   setAssistantTranscript(transcript, { prefetch: true });
   validateAssistantWords(transcript, entry.id);
   prefetchJournalTranslation(entry);
-  state.audioTranscriptBuffers.delete(responseId);
-  if (responseId === "assistant-audio-current") {
-    state.audioEntries.delete(responseId);
+  for (const key of keys) {
+    state.audioTranscriptBuffers.delete(key);
+  }
+  if (keys.includes("assistant-audio-current")) {
+    state.audioEntries.delete("assistant-audio-current");
   }
 }
 
-function getRealtimeResponseId(event, fallback) {
-  return event.response_id || event.item_id || event.response?.id || fallback;
+function getRealtimeAudioKeys(event, fallback) {
+  return uniqueStrings([event.response_id, event.item_id, event.response?.id, fallback]);
 }
 
 function responseLooksLikeTextReview(response) {
   const modalities = response?.output_modalities || response?.modalities || [];
   if (!Array.isArray(modalities) || !modalities.length) return true;
   return modalities.includes("text") && !modalities.includes("audio");
+}
+
+function getResponseMetadata(response) {
+  const responseId = response?.id || "";
+  return {
+    ...(responseId ? state.responseMeta.get(responseId) || {} : {}),
+    ...(response?.metadata || {})
+  };
 }
 
 function buildRecentDialogueContext(limit = 8) {
@@ -1093,16 +1221,53 @@ function removePendingReviewEntry(entryId) {
   if (index >= 0) state.pendingReviewEntryIds.splice(index, 1);
 }
 
-function ensureAssistantJournalEntry(responseId) {
-  let entryId = state.audioEntries.get(responseId);
+function ensureAssistantJournalEntry(keys) {
+  const audioKeys = uniqueStrings(Array.isArray(keys) ? keys : [keys]);
+  let entryId = audioKeys.map((key) => state.audioEntries.get(key)).find(Boolean);
   let entry = entryId ? state.journalEntries.get(entryId) : null;
   if (!entry) {
     const created = addSpeechEntry("assistant", "");
-    entryId = created.id;
-    state.audioEntries.set(responseId, entryId);
+    for (const key of audioKeys) {
+      state.audioEntries.set(key, created.id);
+    }
     return created;
   }
+  for (const key of audioKeys) {
+    state.audioEntries.set(key, entry.id);
+  }
   return entry;
+}
+
+function dedupeAssistantJournalEntry(entry) {
+  if (!entry || entry.role !== "assistant" || !hasTranslatableText(entry.text)) return entry;
+
+  const previous = findPreviousAssistantEntryWithoutLearner(entry);
+  if (!previous || normalizeComparableGreek(previous.text) !== normalizeComparableGreek(entry.text)) {
+    return entry;
+  }
+
+  if (entry.noteNode && !previous.noteNode) {
+    previous.noteNode = entry.noteNode;
+    previous.item.append(previous.noteNode);
+  }
+  for (const [key, entryId] of state.audioEntries.entries()) {
+    if (entryId === entry.id) state.audioEntries.set(key, previous.id);
+  }
+  state.journalEntries.delete(entry.id);
+  entry.item.remove();
+  scrollJournalToBottom();
+  return previous;
+}
+
+function findPreviousAssistantEntryWithoutLearner(entry) {
+  const entries = [...state.journalEntries.values()];
+  const index = entries.findIndex((candidate) => candidate.id === entry.id);
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const candidate = entries[cursor];
+    if (candidate.role === "learner") return null;
+    if (candidate.role === "assistant") return candidate;
+  }
+  return null;
 }
 
 function appendLearnerReview(id, delta, options = {}) {
@@ -1129,13 +1294,13 @@ function appendLearnerReview(id, delta, options = {}) {
     }
     if (normalizedDelta.startsWith(normalizedCurrent)) {
       entry.reviewRaw = delta;
-      entry.reviewText.textContent = normalizeReviewText(delta);
+      updateJournalReview(entry);
       scrollJournalToBottom();
       return;
     }
   }
   entry.reviewRaw = current + delta;
-  entry.reviewText.textContent = normalizeReviewText(entry.reviewRaw);
+  updateJournalReview(entry);
   scrollJournalToBottom();
 }
 
@@ -1204,6 +1369,7 @@ function createJournalEntry({ id, role, title = "", text = "", tone = "normal", 
     id: entryId,
     role,
     item,
+    planStepIndex: state.planStepIndex,
     text: "",
     textNode: document.createElement("p"),
     translationNode: document.createElement("p"),
@@ -1212,9 +1378,19 @@ function createJournalEntry({ id, role, title = "", text = "", tone = "normal", 
     translationText: "",
     translationPending: null,
     translationFailed: false,
+    helpButton: null,
+    helpNode: null,
+    helpSource: "",
+    helpData: null,
+    helpPending: null,
+    helpFailed: false,
+    helpStage: 0,
     reviewRaw: "",
     reviewNode: null,
+    reviewButton: null,
     reviewText: null,
+    reviewCollapsed: false,
+    reviewUserToggled: false,
     noteNode: null
   };
 
@@ -1225,6 +1401,15 @@ function createJournalEntry({ id, role, title = "", text = "", tone = "normal", 
   if (translatable) {
     const actions = document.createElement("div");
     actions.className = "journal-actions";
+    if (role === "assistant") {
+      entry.helpButton = document.createElement("button");
+      entry.helpButton.type = "button";
+      entry.helpButton.className = "mini-button";
+      entry.helpButton.textContent = COPY.buttons.showMeaning;
+      entry.helpButton.disabled = true;
+      entry.helpButton.addEventListener("click", () => toggleJournalHelp(entryId));
+      actions.append(entry.helpButton);
+    }
     entry.translateButton = document.createElement("button");
     entry.translateButton.type = "button";
     entry.translateButton.className = "mini-button";
@@ -1261,6 +1446,10 @@ function updateJournalEntryText(entryId, text) {
     if (entry.translateButton) {
       entry.translateButton.textContent = COPY.buttons.showTranslation;
     }
+  }
+
+  if (entry.helpButton && entry.helpSource !== value) {
+    resetJournalHelp(entry, value);
   }
 
   syncControls();
@@ -1372,17 +1561,261 @@ function updateJournalTranslationButton(entry, modelBusy = isModelBusy()) {
     : COPY.buttons.hideTranslation;
 }
 
+async function toggleJournalHelp(entryId) {
+  const entry = state.journalEntries.get(entryId);
+  if (!entry?.helpButton) return;
+
+  const source = entry.text.trim();
+  const ownPending = entry.helpSource === source && entry.helpPending;
+  const hasHelp = entry.helpSource === source && entry.helpData;
+  if ((isModelBusy() && !ownPending && !hasHelp) || !hasTranslatableText(source)) return;
+
+  if (entry.helpStage >= 3) {
+    entry.helpStage = 0;
+    renderJournalHelp(entry);
+    syncControls();
+    return;
+  }
+
+  try {
+    if (!hasHelp) {
+      await loadJournalHelp(entry, source);
+    }
+    if (entry.helpSource === source) {
+      entry.helpStage = Math.max(1, entry.helpStage + 1);
+      renderJournalHelp(entry);
+    }
+  } catch (error) {
+    addFeedback("Подсказка", error.message, "error");
+  } finally {
+    syncControls();
+  }
+}
+
+function resetJournalHelp(entry, source) {
+  entry.helpSource = source;
+  entry.helpData = null;
+  entry.helpPending = null;
+  entry.helpFailed = false;
+  entry.helpStage = 0;
+  if (entry.helpNode) {
+    entry.helpNode.textContent = "";
+    entry.helpNode.hidden = true;
+  }
+  if (entry.helpButton) {
+    entry.helpButton.textContent = COPY.buttons.showMeaning;
+  }
+}
+
+function loadJournalHelp(entry, source) {
+  const value = cleanTranscriptText(source);
+  if (!hasTranslatableText(value)) return Promise.resolve(null);
+  if (entry.helpSource === value && entry.helpData) {
+    return Promise.resolve(entry.helpData);
+  }
+  if (entry.helpSource === value && entry.helpPending) {
+    return entry.helpPending;
+  }
+
+  const cacheKey = buildAssistantHelpCacheKey(value, entry.planStepIndex);
+  const cached = state.assistantHelpCache.get(cacheKey);
+  if (cached && Object.prototype.hasOwnProperty.call(cached, "data")) {
+    entry.helpSource = value;
+    entry.helpData = cached.data;
+    entry.helpFailed = false;
+    return Promise.resolve(cached.data);
+  }
+  if (cached?.promise) {
+    entry.helpSource = value;
+    entry.helpPending = cached.promise
+      .then((data) => {
+        if (entry.helpSource === value) {
+          entry.helpData = data;
+          entry.helpFailed = false;
+        }
+        return data;
+      })
+      .finally(() => {
+        entry.helpPending = null;
+        syncControls();
+      });
+    return entry.helpPending;
+  }
+
+  entry.helpSource = value;
+  entry.helpFailed = false;
+  const pending = withModelRequest(() =>
+    postJson("/api/assistant-help", {
+      scenarioId: state.scenario?.id || "",
+      assistantText: value,
+      currentStepIndex: entry.planStepIndex,
+      recentDialogue: buildRecentDialogueContext()
+    })
+  )
+    .then((help) => {
+      const data = normalizeAssistantHelp(help);
+      state.assistantHelpCache.set(cacheKey, { data });
+      if (entry.helpSource === value) {
+        entry.helpData = data;
+      }
+      return data;
+    })
+    .catch((error) => {
+      state.assistantHelpCache.delete(cacheKey);
+      if (entry.helpSource === value) {
+        entry.helpFailed = true;
+      }
+      throw error;
+    })
+    .finally(() => {
+      if (entry.helpPending === pending) {
+        entry.helpPending = null;
+        syncControls();
+      }
+    });
+
+  entry.helpPending = pending;
+  state.assistantHelpCache.set(cacheKey, { promise: pending });
+  syncControls();
+  return pending;
+}
+
+function normalizeAssistantHelp(help) {
+  return {
+    explanationRu: cleanTranscriptText(help?.explanationRu),
+    replyRu: cleanTranscriptText(help?.replyRu),
+    replyGreek: cleanTranscriptText(help?.replyGreek)
+  };
+}
+
+function renderJournalHelp(entry) {
+  ensureJournalHelpNode(entry);
+  if (!entry.helpStage || !entry.helpData) {
+    entry.helpNode.hidden = true;
+    entry.helpButton.textContent = COPY.buttons.showMeaning;
+    return;
+  }
+
+  const blocks = [];
+  if (entry.helpStage >= 1) {
+    blocks.push(["Что это значит", entry.helpData.explanationRu]);
+  }
+  if (entry.helpStage >= 2) {
+    blocks.push(["Что сказать", entry.helpData.replyRu]);
+  }
+  if (entry.helpStage >= 3) {
+    blocks.push(["Перевод", entry.helpData.replyGreek]);
+  }
+
+  entry.helpNode.replaceChildren(
+    ...blocks.map(([title, text]) => {
+      const block = document.createElement("span");
+      const label = document.createElement("strong");
+      const copy = document.createElement("span");
+      label.textContent = title;
+      copy.textContent = text || "Нет подсказки.";
+      block.append(label, copy);
+      return block;
+    })
+  );
+  entry.helpNode.hidden = false;
+  entry.helpButton.textContent =
+    entry.helpStage === 1
+      ? COPY.buttons.showSuggestedReply
+      : entry.helpStage === 2
+        ? COPY.buttons.showGreekReply
+        : COPY.buttons.hideHint;
+  scrollJournalToBottom();
+}
+
+function ensureJournalHelpNode(entry) {
+  if (entry.helpNode) return;
+  entry.helpNode = document.createElement("div");
+  entry.helpNode.className = "journal-help";
+  entry.helpNode.hidden = true;
+  entry.item.insertBefore(entry.helpNode, entry.translationNode);
+}
+
+function updateJournalHelpButton(entry, modelBusy = isModelBusy()) {
+  if (!entry?.helpButton) return;
+  const source = entry.text.trim();
+  if (!hasTranslatableText(source)) {
+    entry.helpButton.disabled = true;
+    entry.helpButton.setAttribute("aria-busy", "false");
+    entry.helpButton.textContent = COPY.buttons.showMeaning;
+    return;
+  }
+
+  const hasPending = entry.helpSource === source && entry.helpPending;
+  if (hasPending) {
+    entry.helpButton.disabled = true;
+    entry.helpButton.setAttribute("aria-busy", "true");
+    entry.helpButton.textContent = "Готовлю";
+    return;
+  }
+
+  const hasHelp = entry.helpSource === source && entry.helpData;
+  const hasFailed = entry.helpSource === source && entry.helpFailed;
+  entry.helpButton.disabled = modelBusy && !hasHelp;
+  entry.helpButton.setAttribute("aria-busy", "false");
+  if (hasFailed && !hasHelp) {
+    entry.helpButton.textContent = "Повторить";
+    return;
+  }
+  if (!entry.helpStage) {
+    entry.helpButton.textContent = COPY.buttons.showMeaning;
+  } else if (entry.helpStage === 1) {
+    entry.helpButton.textContent = COPY.buttons.showSuggestedReply;
+  } else if (entry.helpStage === 2) {
+    entry.helpButton.textContent = COPY.buttons.showGreekReply;
+  } else {
+    entry.helpButton.textContent = COPY.buttons.hideHint;
+  }
+}
+
+function buildAssistantHelpCacheKey(text, stepIndex) {
+  return [state.scenario?.id || "", stepIndex, cleanTranscriptText(text)].join("\n");
+}
+
 function ensureJournalReview(entry) {
   if (entry.reviewNode) return;
   const review = document.createElement("div");
   review.className = "journal-review";
-  const title = document.createElement("strong");
+  const title = document.createElement("button");
+  title.type = "button";
+  title.className = "journal-review-toggle";
   title.textContent = "Разбор преподавателя";
+  title.setAttribute("aria-expanded", "true");
+  title.addEventListener("click", () => {
+    entry.reviewUserToggled = true;
+    setJournalReviewCollapsed(entry, !entry.reviewCollapsed);
+  });
   const text = document.createElement("p");
   review.append(title, text);
   entry.reviewNode = review;
+  entry.reviewButton = title;
   entry.reviewText = text;
   entry.item.append(review);
+}
+
+function updateJournalReview(entry) {
+  if (!entry.reviewText) return;
+  const text = normalizeReviewText(entry.reviewRaw);
+  const hasIssues = reviewHasCorrections(text);
+  entry.reviewText.textContent = text;
+  entry.reviewNode.classList.toggle("journal-review--ok", !hasIssues);
+  entry.reviewNode.classList.toggle("journal-review--issues", hasIssues);
+  if (!entry.reviewUserToggled) {
+    setJournalReviewCollapsed(entry, !hasIssues);
+  }
+}
+
+function setJournalReviewCollapsed(entry, collapsed) {
+  if (!entry.reviewText || !entry.reviewButton) return;
+  entry.reviewCollapsed = Boolean(collapsed);
+  entry.reviewText.hidden = entry.reviewCollapsed;
+  entry.reviewButton.setAttribute("aria-expanded", String(!entry.reviewCollapsed));
+  entry.reviewButton.textContent = "Разбор преподавателя";
 }
 
 function setJournalNote(entryId, text, tone = "normal") {
@@ -1416,6 +1849,14 @@ function cleanTranscriptText(text) {
   return String(text || "").replace(/\s+/g, " ").trim();
 }
 
+function uniqueStrings(values) {
+  return [...new Set(values.map((value) => String(value || "").trim()).filter(Boolean))];
+}
+
+function normalizeComparableGreek(text) {
+  return normalizeGreekWord(cleanTranscriptText(text));
+}
+
 function hasTranslatableText(text) {
   return Boolean(text && text !== EMPTY_TRANSCRIPT && /[\u0370-\u03ff\u1f00-\u1fff]/iu.test(text));
 }
@@ -1429,18 +1870,54 @@ function clampNumber(value, min, max) {
 function normalizeReviewText(text) {
   return String(text || "")
     .replace(
-      /(?:^|\n)\s*(?:Хорошо,\s*)?(?:Сейчас\s+разберу|Давай\s+[^.\n]*проверим|Сейчас\s+проверю)[^\n.]*[.:]?\s*/giu,
+      /(?:^|\n)\s*(?:Хорошо,\s*)?(?:Сейчас(?:\s+\S+){0,4}\s+(?:разберу|проверю)|Давай\s+[^.\n]*проверим)[^\n.]*[.:]?\s*/giu,
       "\n"
     )
     .replace(/\s*\|\s*/g, "\n")
     .replace(/\bИсправление\s*:/giu, "Что исправить:")
     .replace(/\bЛучше\s*:/giu, "Как лучше сказать:")
     .replace(/\bПричина\s*:/giu, "Почему так:")
+    .replace(/([^\n])\s*(Что получилось|Что исправить|Как лучше сказать|Почему так)\s*:?\s*/giu, "$1\n$2\n")
+    .replace(/^\s*(Что получилось|Что исправить|Как лучше сказать|Почему так)\s*:?\s*/giu, "$1\n")
     .replace(/\bОК\b/giu, "Хорошо")
     .replace(/\.{3,}/g, "")
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+function reviewHasCorrections(text) {
+  const normalized = String(text || "")
+    .toLocaleLowerCase("ru-RU")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return false;
+
+  const noIssuePatterns = [
+    /исправлять ничего не нужно/u,
+    /ничего исправлять не нужно/u,
+    /исправлений не требуется/u,
+    /исправлений нет/u,
+    /ошибок нет/u,
+    /фраза звучит естественно/u
+  ];
+  const issuePatterns = [
+    /что исправить\s+(?!исправлять ничего не нужно|ничего исправлять не нужно|исправлений не требуется|исправлений нет|нет\b)/u,
+    /звучит неестественно/u,
+    /неверн/u,
+    /(?:есть\s+)?ошибка\s+в/u,
+    /ошибку/u,
+    /нестандартн/u,
+    /не подходит/u,
+    /нужно использовать/u,
+    /нужно\s+(?:поставить|заменить|сказать|употребить|использовать)/u,
+    /требует\s+(?:винительного|родительного|дательного|формы|падежа)/u
+  ];
+
+  return issuePatterns.some((pattern) => pattern.test(normalized))
+    ? true
+    : !noIssuePatterns.some((pattern) => pattern.test(normalized)) &&
+        normalized.includes("что исправить");
 }
 
 function compactReviewText(text) {

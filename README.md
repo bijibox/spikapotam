@@ -32,6 +32,9 @@ WORD_IMPORT_MAX_OUTPUT_TOKENS=2400
 TRANSLATION_MODEL=gpt-5.4-mini
 TRANSLATION_REASONING_EFFORT=none
 TRANSLATION_MAX_OUTPUT_TOKENS=160
+ASSISTANT_HELP_MODEL=gpt-5.4-mini
+ASSISTANT_HELP_REASONING_EFFORT=none
+ASSISTANT_HELP_MAX_OUTPUT_TOKENS=520
 REALTIME_FEMALE_VOICE=marin
 REALTIME_MALE_VOICE=cedar
 ```
@@ -50,3 +53,4 @@ API key используется только сервером. Браузер �
 Для импорта слов используется отдельная быстрая модель `WORD_IMPORT_MODEL`. Чтобы не передавать профиль reasoning, установите `WORD_IMPORT_REASONING_EFFORT=off`; любое другое значение будет передано как `reasoning.effort`.
 
 Для переводов используется отдельная быстрая модель `TRANSLATION_MODEL`.
+Для подсказки «Что это значит» используется `ASSISTANT_HELP_MODEL`; если переменная не задана, берётся модель перевода.

@@ -25,6 +25,11 @@ const TRANSLATION_MODEL = process.env.TRANSLATION_MODEL || "gpt-5.4-mini";
 const TRANSLATION_REASONING_EFFORT = process.env.TRANSLATION_REASONING_EFFORT ?? "none";
 const TRANSLATION_MAX_OUTPUT_TOKENS =
   Number.parseInt(process.env.TRANSLATION_MAX_OUTPUT_TOKENS || "160", 10) || 160;
+const ASSISTANT_HELP_MODEL = process.env.ASSISTANT_HELP_MODEL || TRANSLATION_MODEL;
+const ASSISTANT_HELP_REASONING_EFFORT =
+  process.env.ASSISTANT_HELP_REASONING_EFFORT ?? TRANSLATION_REASONING_EFFORT;
+const ASSISTANT_HELP_MAX_OUTPUT_TOKENS =
+  Number.parseInt(process.env.ASSISTANT_HELP_MAX_OUTPUT_TOKENS || "520", 10) || 520;
 const REALTIME_MODEL = process.env.REALTIME_MODEL || "gpt-realtime-2";
 const REALTIME_TRANSCRIPTION_MODEL =
   process.env.REALTIME_TRANSCRIPTION_MODEL || "gpt-realtime-whisper";
@@ -107,6 +112,11 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "POST" && url.pathname === "/api/translate") {
       await handleTranslation(req, res);
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/assistant-help") {
+      await handleAssistantHelp(req, res);
       return;
     }
 
@@ -388,6 +398,51 @@ async function handleTranslation(req, res) {
   sendJson(res, 200, {
     source: { assistant: "Spikapotam" },
     translation
+  });
+}
+
+async function handleAssistantHelp(req, res) {
+  if (!OPENAI_API_KEY) {
+    sendJson(res, 401, {
+      error: "Для подсказки нужен ключ OpenAI."
+    });
+    return;
+  }
+
+  const body = await readJson(req, jsonLimitBytes);
+  const scenarioId = String(body.scenarioId || "").trim();
+  const assistantText = String(body.assistantText || body.text || "").trim();
+  const recentDialogue = String(body.recentDialogue || "").trim();
+
+  if (!assistantText || assistantText === "...") {
+    sendJson(res, 400, { error: "Нет реплики собеседника для подсказки." });
+    return;
+  }
+
+  cleanupScenarioStore();
+  const lesson = scenarioStore.get(scenarioId);
+  if (!lesson) {
+    sendJson(res, 404, {
+      error: "Сценарий не найден. Создайте новый сценарий."
+    });
+    return;
+  }
+
+  const plan = Array.isArray(lesson.scenario.conversationPlan)
+    ? lesson.scenario.conversationPlan
+    : [];
+  const currentStepIndex = clampInteger(body.currentStepIndex, 0, Math.max(0, plan.length - 1));
+  const help = await buildAssistantHelp({
+    scenario: lesson.scenario,
+    knownWords: lesson.knownWords,
+    assistantText,
+    currentStepIndex,
+    recentDialogue
+  });
+
+  sendJson(res, 200, {
+    source: { assistant: "Spikapotam" },
+    ...help
   });
 }
 
@@ -690,6 +745,7 @@ async function evaluateScenarioProgress({ scenario, currentStepIndex, transcript
     "For an A ή B question, the learner completes the step only if they choose A, choose B, clearly refuse, or give an answer that directly resolves that choice.",
     "For a ναι ή όχι question, the learner completes the step only if they answer yes/no or directly state the requested preference.",
     "If the learner repeats an answer from an earlier step while the current step asks something else, mark it incomplete.",
+    "On the last planned step, be permissive: any clear answer to the current question, thanks, or farewell completes the scenario.",
     "If the learner asks a side question, mark it incomplete with answerType side_question.",
     "Write reason in short Russian."
   ].join("\n");
@@ -885,6 +941,100 @@ async function translateWithSpikapotam(text) {
   }
 
   return extractResponseText(data).trim();
+}
+
+async function buildAssistantHelp({
+  scenario,
+  knownWords,
+  assistantText,
+  currentStepIndex,
+  recentDialogue
+}) {
+  const plan = Array.isArray(scenario.conversationPlan) ? scenario.conversationPlan : [];
+  const currentStep = plan[currentStepIndex] || {};
+  const schema = {
+    type: "object",
+    additionalProperties: false,
+    required: ["explanationRu", "replyRu", "replyGreek"],
+    properties: {
+      explanationRu: { type: "string" },
+      replyRu: { type: "string" },
+      replyGreek: { type: "string" }
+    }
+  };
+  const allowedWords = knownWords.map((word) => `${word.greek} — ${word.russian}`).join("\n");
+
+  const systemPrompt = [
+    "You are Spikapotam, a Russian-speaking helper for a Greek speaking drill.",
+    "Return strictly valid JSON matching the schema.",
+    "Explain the interlocutor's latest Greek line and suggest one learner reply.",
+    "explanationRu: one short Russian explanation of what the interlocutor wants or asks.",
+    "replyRu: one natural Russian answer the learner can say in this scene.",
+    "replyGreek: one short A1-A2 Greek answer matching replyRu.",
+    "Use only Greek words from the active dictionary when possible.",
+    "If the exact answer cannot be built from the dictionary, use the closest simple Greek phrase and keep it very short.",
+    "Do not add quotes, markdown, alternatives, grammar lectures, or extra keys."
+  ].join("\n");
+
+  const userPrompt = [
+    `Topic: ${scenario.topicTitle}`,
+    `Learner mission: ${scenario.learnerMission}`,
+    `Character: ${scenario.characterName}, ${scenario.characterRole}`,
+    "",
+    `Current step number: ${currentStepIndex + 1} of ${plan.length || 1}`,
+    `Current character question from plan: ${currentStep.assistantQuestionGreek || ""}`,
+    `Learner task for current step: ${currentStep.learnerTask || ""}`,
+    "",
+    recentDialogue ? `Recent dialogue:\n${recentDialogue}` : "Recent dialogue: none",
+    "",
+    `Latest interlocutor line: ${assistantText}`,
+    "",
+    "Active dictionary:",
+    allowedWords || "(empty)"
+  ].join("\n");
+
+  const payload = withOptionalReasoning(
+    {
+      model: ASSISTANT_HELP_MODEL,
+      max_output_tokens: ASSISTANT_HELP_MAX_OUTPUT_TOKENS,
+      input: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt }
+      ],
+      text: {
+        format: {
+          type: "json_schema",
+          name: "greek_assistant_help",
+          strict: true,
+          schema
+        }
+      }
+    },
+    ASSISTANT_HELP_REASONING_EFFORT
+  );
+
+  const response = await fetch(`${OPENAI_BASE_URL}/responses`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${OPENAI_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(payload)
+  });
+
+  const data = await response.json().catch(async () => ({
+    raw: await response.text()
+  }));
+  if (!response.ok) {
+    throw new Error(`Не удалось подготовить подсказку: ${safeErrorText(JSON.stringify(data))}`);
+  }
+
+  const parsed = JSON.parse(extractResponseText(data));
+  return {
+    explanationRu: String(parsed.explanationRu || "").trim(),
+    replyRu: String(parsed.replyRu || "").trim(),
+    replyGreek: String(parsed.replyGreek || "").trim()
+  };
 }
 
 function buildRealtimeInstructions(scenario, knownWords) {
