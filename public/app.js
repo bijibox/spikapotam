@@ -15,6 +15,7 @@ const els = {
   topicTitle: document.querySelector("#topicTitle"),
   learnerMission: document.querySelector("#learnerMission"),
   targetWordsList: document.querySelector("#targetWordsList"),
+  learnerChecklist: document.querySelector("#learnerChecklist"),
   voiceState: document.querySelector("#voiceState"),
   voiceDetail: document.querySelector("#voiceDetail"),
   userTranscript: document.querySelector("#userTranscript"),
@@ -56,6 +57,10 @@ const state = {
   audioTranscriptBuffers: new Map(),
   reviewEntries: new Map(),
   pendingReviewEntryIds: [],
+  planStepIndex: 0,
+  planStepStatuses: [],
+  planProgressSerial: 0,
+  lastPlanProgress: null,
   assistantTranslationSource: "",
   assistantTranslationText: ""
 };
@@ -105,6 +110,7 @@ async function createScenario() {
     const payload = { knownWords: state.words };
     const result = await postJson("/api/scenario", payload);
     state.scenario = result;
+    resetPlanProgress(result.scenario);
     renderScenario(result.scenario);
     addFeedback(
       "Сценарий",
@@ -129,8 +135,61 @@ function renderScenario(scenario) {
       return chip;
     })
   );
+  renderLearnerChecklist(scenario.conversationPlan);
   els.userTranscript.textContent = EMPTY_TRANSCRIPT;
   setAssistantTranscript(scenario.starterGreek || EMPTY_TRANSCRIPT);
+}
+
+function resetPlanProgress(scenario) {
+  const steps = Array.isArray(scenario?.conversationPlan) ? scenario.conversationPlan : [];
+  state.planStepIndex = 0;
+  state.planStepStatuses = steps.map(() => "pending");
+  state.lastPlanProgress = null;
+  state.planProgressSerial += 1;
+}
+
+function renderLearnerChecklist(plan) {
+  const steps = Array.isArray(plan) ? plan : [];
+  if (!steps.length) {
+    const empty = document.createElement("li");
+    empty.className = "empty-state";
+    empty.textContent = "Чеклист появится после создания сценария.";
+    els.learnerChecklist.replaceChildren(empty);
+    return;
+  }
+
+  els.learnerChecklist.replaceChildren(
+    ...steps.map((step, index) => {
+      const item = document.createElement("li");
+      const status = getPlanStepStatus(index, steps.length);
+      item.className = `learner-checklist-item learner-checklist-item--${status}`;
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.id = `learnerChecklistStep${index + 1}`;
+      checkbox.checked = status === "completed";
+      checkbox.disabled = true;
+      checkbox.setAttribute("aria-label", `Отметить шаг ${index + 1}`);
+
+      const label = document.createElement("label");
+      label.htmlFor = checkbox.id;
+      const task = document.createElement("strong");
+      task.textContent = step.learnerTask || `Шаг ${index + 1}`;
+      const signal = document.createElement("span");
+      signal.textContent = step.completionSignal || "";
+      label.append(task);
+      if (signal.textContent) label.append(signal);
+
+      item.append(checkbox, label);
+      return item;
+    })
+  );
+}
+
+function getPlanStepStatus(index, totalSteps) {
+  if (state.planStepStatuses[index] === "completed") return "completed";
+  if (state.planStepIndex >= totalSteps) return "completed";
+  if (index === state.planStepIndex) return "current";
+  return "pending";
 }
 
 async function startRealtime() {
@@ -220,6 +279,7 @@ function sendInitialGreeting() {
       output_modalities: ["audio"],
       instructions: [
         "Начни тренировку в заданной роли.",
+        "Это первый шаг строгого плана разговора. Задай стартовый вопрос и жди ответа ученика.",
         "Произнеси только одну короткую греческую реплику.",
         `Используй эту первую реплику, если она естественна: ${scenario.starterGreek}`,
         "Не произноси русский текст."
@@ -291,7 +351,7 @@ function handleRealtimeMessage(message) {
   }
 }
 
-function handleUserTranscript(transcript) {
+async function handleUserTranscript(transcript) {
   const value = cleanTranscriptText(transcript);
   els.userTranscript.textContent = value;
   if (!value) {
@@ -311,7 +371,52 @@ function handleUserTranscript(transcript) {
     );
   }
   requestCorrection(transcript, queued, entry.id);
+  await updatePlanProgressFromLearner(transcript, entry.id);
   requestGreekReply();
+}
+
+async function updatePlanProgressFromLearner(transcript, journalEntryId) {
+  const scenario = state.scenario?.scenario;
+  const scenarioId = state.scenario?.id;
+  const plan = Array.isArray(scenario?.conversationPlan) ? scenario.conversationPlan : [];
+  if (!scenarioId || !plan.length) return;
+
+  const serial = ++state.planProgressSerial;
+  const currentStepIndex = Math.min(state.planStepIndex, plan.length - 1);
+  try {
+    const progress = await postJson("/api/scenario/progress", {
+      scenarioId,
+      currentStepIndex,
+      transcript,
+      recentDialogue: buildRecentDialogueContext()
+    });
+    if (serial !== state.planProgressSerial) return;
+    applyPlanProgress(progress);
+  } catch (error) {
+    if (serial === state.planProgressSerial && journalEntryId) {
+      setJournalNote(journalEntryId, `План не обновлён: ${error.message}`, "warning");
+    }
+  }
+}
+
+function applyPlanProgress(progress) {
+  const scenario = state.scenario?.scenario;
+  const plan = Array.isArray(scenario?.conversationPlan) ? scenario.conversationPlan : [];
+  if (!plan.length) return;
+
+  const currentStepIndex = clampNumber(progress.currentStepIndex, 0, plan.length - 1);
+  const nextStepIndex = clampNumber(progress.nextStepIndex, currentStepIndex, plan.length);
+  state.lastPlanProgress = progress;
+
+  if (progress.completesCurrentStep) {
+    state.planStepStatuses[currentStepIndex] = "completed";
+    for (let index = 0; index < nextStepIndex; index += 1) {
+      state.planStepStatuses[index] = "completed";
+    }
+  }
+
+  state.planStepIndex = nextStepIndex;
+  renderLearnerChecklist(plan);
 }
 
 function requestCorrection(transcript, queuedWords, journalEntryId) {
@@ -331,6 +436,8 @@ function requestCorrection(transcript, queuedWords, journalEntryId) {
         "Не считай новое слово ошибкой только потому, что оно новое.",
         "Проверь грамматику, форму, порядок слов и естественность.",
         "Сделай разбор в коротких строках с полными формулировками без сокращений, символа | и многоточий.",
+        "Не добавляй вводные фразы вроде «Сейчас разберу» или «Давай проверим».",
+        "Начинай сразу с первого полезного заголовка.",
         "Используй такие заголовки, когда они уместны: Что получилось, Что исправить, Как лучше сказать, Почему так.",
         "Если ошибок нет, прямо скажи, что фраза звучит естественно.",
         "Греческий вариант в строке Как лучше сказать должен использовать текущий словарь."
@@ -344,6 +451,9 @@ function requestGreekReply() {
   const scenario = state.scenario?.scenario;
   const allowedWords = state.words.map((word) => word.greek).join(", ");
   const targetWords = scenario?.targetWords?.join(", ") || "";
+  const planLines = formatConversationPlan(scenario?.conversationPlan);
+  const currentStepContext = formatCurrentPlanStep(scenario?.conversationPlan);
+  const lastProgressContext = formatLastPlanProgress();
   const recentDialogue = buildRecentDialogueContext();
   sendRealtimeEvent({
     type: "response.create",
@@ -352,11 +462,17 @@ function requestGreekReply() {
       output_modalities: ["audio"],
       instructions: [
         "Продолжай текущую сцену голосом только на греческом.",
-        "Одна короткая реплика или один вопрос.",
+        "Обычно одна короткая реплика или один вопрос.",
+        "Если отвечаешь на побочный вопрос ученика, можно сказать короткий ответ и сразу повторить текущий вопрос.",
+        "Не выбирай шаг сам. Текущий шаг уже вычислен приложением.",
+        "Задай вопрос текущего шага, который указан ниже.",
+        "Если ученик еще не выполнил задачу текущего шага, повтори текущий вопрос дословно или почти дословно.",
+        "Если ученик задал побочный вопрос, ответь одной короткой греческой фразой и сразу снова задай текущий вопрос.",
+        "Не добавляй вводные слова перед вопросом, если они не входят в текущий вопрос.",
+        "Не выполняй задание ученика за него.",
         "Не начинай сцену заново.",
         "Не повторяй приветствие и не говори снова καλημέρα или γεια, если приветствие уже было.",
         "Не повторяй свою предыдущую греческую реплику дословно.",
-        "Сделай следующий маленький шаг диалога: уточни выбор, подтверди, предложи вариант или задай простой вопрос по заданию пользователя.",
         "Используй только слова из текущего словаря пользователя.",
         `Текущий словарь пользователя: ${allowedWords}`,
         targetWords ? `Целевые слова сценария: ${targetWords}` : "",
@@ -368,6 +484,9 @@ function requestGreekReply() {
               `Задание пользователя: ${scenario.learnerMission}`
             ].join("\n")
           : "",
+        planLines ? `Строгий план разговора:\n${planLines}` : "",
+        currentStepContext,
+        lastProgressContext,
         recentDialogue ? `Последние реплики:\n${recentDialogue}` : "Последние реплики: пока нет.",
         "Не произноси русские исправления."
       ]
@@ -391,18 +510,26 @@ function buildRealtimeInstructions() {
   const scenario = state.scenario?.scenario;
   const allowedWords = state.words.map((word) => word.greek).join(", ");
   const targetWords = scenario?.targetWords?.join(", ") || "";
+  const planLines = formatConversationPlan(scenario?.conversationPlan);
+  const currentStepContext = formatCurrentPlanStep(scenario?.conversationPlan);
 
   return [
     "Ты строгий голосовой преподаватель греческого языка для русскоязычного пользователя.",
     `Текущий словарь пользователя: ${allowedWords}`,
     "Пользователь может отвечать как умеет. Новые слова пользователя приложение помещает в очередь добавления словаря.",
-    "Голосом говори только по-гречески, коротко: одна реплика или вопрос.",
+    "Голосом говори только по-гречески и коротко: обычно одна реплика или вопрос.",
+    "Если отвечаешь на побочный вопрос ученика, можно сказать короткий ответ и сразу повторить текущий вопрос.",
     "Не произноси русские исправления голосом.",
+    "Не выбирай текущий шаг сам: приложение хранит номер шага и передаёт его отдельно.",
+    "В каждый момент есть текущий вопрос. Задай именно его и жди ответа ученика.",
+    "Не переходи к следующему шагу по своей инициативе.",
+    "Если ученик задал побочный вопрос или ушел в сторону, ответь одной короткой греческой фразой и снова задай текущий вопрос.",
+    "Не выполняй задание ученика за него.",
     "Первая греческая реплика используется только один раз в самом начале тренировки.",
     "После ответа пользователя продолжай сцену, а не начинай ее заново.",
     "Не повторяй приветствие и не говори снова καλημέρα или γεια, если приветствие уже было.",
     "Не повторяй свою предыдущую греческую реплику дословно.",
-    "Каждой новой голосовой репликой делай следующий маленький шаг сцены: уточни выбор, подтверди, предложи вариант или задай простой вопрос по заданию пользователя.",
+    "Каждой новой голосовой репликой держись текущего шага сцены: уточни выбор, подтверди, предложи вариант или задай простой вопрос только в рамках этого шага.",
     "Текстовый разбор пиши только по-русски, полными формулировками без сокращений, символа | и многоточий.",
     "Для разбора используй строки: Что получилось, Что исправить, Как лучше сказать, Почему так.",
     "Критично исправляй грамматику, форму, порядок слов и естественность.",
@@ -412,9 +539,56 @@ function buildRealtimeInstructions() {
           `Собеседник: ${scenario.characterName}, ${scenario.characterRole}`,
           `Характер: ${scenario.characterPersonality}`,
           `Задание пользователя: ${scenario.learnerMission}`,
-          `Целевые слова: ${targetWords}`
+          `Целевые слова: ${targetWords}`,
+          "",
+          "Строгий план разговора:",
+          planLines || "- План не задан.",
+          currentStepContext
         ].join("\n")
       : ""
+  ].join("\n");
+}
+
+function formatConversationPlan(plan = []) {
+  if (!Array.isArray(plan) || !plan.length) return "";
+  return plan
+    .map((step, index) =>
+      [
+        `${index + 1}. Цель собеседника: ${step.assistantMove}`,
+        `   Вопрос собеседника: ${step.assistantQuestionGreek}`,
+        `   Задача ученика: ${step.learnerTask}`,
+        `   Переход дальше только если: ${step.completionSignal}`
+      ].join("\n")
+    )
+    .join("\n");
+}
+
+function formatCurrentPlanStep(plan = []) {
+  if (!Array.isArray(plan) || !plan.length) return "";
+  if (state.planStepIndex >= plan.length) {
+    return [
+      "Текущее состояние плана: все шаги закрыты.",
+      "Задача собеседника: завершить сцену одной короткой греческой фразой благодарности или прощания."
+    ].join("\n");
+  }
+
+  const step = plan[state.planStepIndex];
+  return [
+    `Текущий шаг приложения: ${state.planStepIndex + 1} из ${plan.length}`,
+    `Текущий вопрос собеседника: ${step.assistantQuestionGreek}`,
+    `Текущая задача ученика: ${step.learnerTask}`,
+    `Переход дальше только если: ${step.completionSignal}`,
+    `Если нужно повторить вопрос, произнеси именно: ${step.assistantQuestionGreek}`
+  ].join("\n");
+}
+
+function formatLastPlanProgress() {
+  if (!state.lastPlanProgress) return "";
+  return [
+    "Оценка последней реплики ученика:",
+    `- Текущий шаг закрыт: ${state.lastPlanProgress.completesCurrentStep ? "да" : "нет"}`,
+    `- Тип ответа: ${state.lastPlanProgress.answerType || "unclear"}`,
+    `- Причина: ${state.lastPlanProgress.reason || ""}`
   ].join("\n");
 }
 
@@ -579,8 +753,16 @@ function appendLearnerReview(id, delta, options = {}) {
   ensureJournalReview(entry);
   const current = entry.reviewRaw || "";
   if (options.final && current) {
-    if (current === delta || current.endsWith(delta)) return;
-    if (delta.startsWith(current)) {
+    const normalizedCurrent = compactReviewText(current);
+    const normalizedDelta = compactReviewText(delta);
+    if (
+      normalizedCurrent === normalizedDelta ||
+      normalizedCurrent.endsWith(normalizedDelta) ||
+      normalizedCurrent.includes(normalizedDelta)
+    ) {
+      return;
+    }
+    if (normalizedDelta.startsWith(normalizedCurrent)) {
       entry.reviewRaw = delta;
       entry.reviewText.textContent = normalizeReviewText(delta);
       scrollJournalToBottom();
@@ -803,8 +985,18 @@ function hasTranslatableText(text) {
   return Boolean(text && text !== EMPTY_TRANSCRIPT && /[\u0370-\u03ff\u1f00-\u1fff]/iu.test(text));
 }
 
+function clampNumber(value, min, max) {
+  const number = Number.parseInt(value, 10);
+  if (!Number.isFinite(number)) return min;
+  return Math.min(max, Math.max(min, number));
+}
+
 function normalizeReviewText(text) {
   return String(text || "")
+    .replace(
+      /(?:^|\n)\s*(?:Хорошо,\s*)?(?:Сейчас\s+разберу|Давай\s+[^.\n]*проверим|Сейчас\s+проверю)[^\n.]*[.:]?\s*/giu,
+      "\n"
+    )
     .replace(/\s*\|\s*/g, "\n")
     .replace(/\bИсправление\s*:/giu, "Что исправить:")
     .replace(/\bЛучше\s*:/giu, "Как лучше сказать:")
@@ -814,6 +1006,10 @@ function normalizeReviewText(text) {
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+function compactReviewText(text) {
+  return normalizeReviewText(text).replace(/\s+/g, " ").trim();
 }
 
 function createJournalId(prefix) {

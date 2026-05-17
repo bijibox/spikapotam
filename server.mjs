@@ -72,6 +72,11 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "POST" && url.pathname === "/api/scenario/progress") {
+      await handleScenarioProgress(req, res);
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/api/words/import") {
       await handleWordImport(req, res);
       return;
@@ -204,6 +209,68 @@ async function handleScenario(req, res) {
       assistant: "Spikapotam"
     },
     scenario
+  });
+}
+
+async function handleScenarioProgress(req, res) {
+  if (!OPENAI_API_KEY) {
+    sendJson(res, 401, {
+      error: "Для обновления плана нужен ключ OpenAI."
+    });
+    return;
+  }
+
+  const body = await readJson(req, jsonLimitBytes);
+  const scenarioId = String(body.scenarioId || "").trim();
+  const transcript = String(body.transcript || "").trim();
+  const recentDialogue = String(body.recentDialogue || "").trim();
+
+  cleanupScenarioStore();
+  const lesson = scenarioStore.get(scenarioId);
+  if (!lesson) {
+    sendJson(res, 404, {
+      error: "Сценарий не найден. Создайте новый сценарий."
+    });
+    return;
+  }
+
+  const plan = Array.isArray(lesson.scenario.conversationPlan)
+    ? lesson.scenario.conversationPlan
+    : [];
+  if (!plan.length) {
+    sendJson(res, 200, {
+      currentStepIndex: 0,
+      nextStepIndex: 0,
+      completesCurrentStep: false,
+      answerType: "unclear",
+      reason: "У сценария нет плана."
+    });
+    return;
+  }
+
+  const currentStepIndex = clampInteger(body.currentStepIndex, 0, plan.length - 1);
+  const progress = transcript
+    ? await evaluateScenarioProgress({
+        scenario: lesson.scenario,
+        currentStepIndex,
+        transcript,
+        recentDialogue
+      })
+    : {
+        completesCurrentStep: false,
+        answerType: "unclear",
+        reason: "Речь ученика не распознана."
+      };
+  const nextStepIndex = progress.completesCurrentStep
+    ? Math.min(currentStepIndex + 1, plan.length)
+    : currentStepIndex;
+
+  sendJson(res, 200, {
+    currentStepIndex,
+    nextStepIndex,
+    completesCurrentStep: Boolean(progress.completesCurrentStep),
+    answerType: progress.answerType || "unclear",
+    reason: progress.reason || ""
   });
 }
 
@@ -367,6 +434,7 @@ async function generateScenario(knownWords) {
       "characterPersonality",
       "learnerMission",
       "starterGreek",
+      "conversationPlan",
       "targetWords",
       "difficulty"
     ],
@@ -378,6 +446,27 @@ async function generateScenario(knownWords) {
       characterPersonality: { type: "string" },
       learnerMission: { type: "string" },
       starterGreek: { type: "string" },
+      conversationPlan: {
+        type: "array",
+        minItems: 4,
+        maxItems: 7,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: [
+            "assistantMove",
+            "assistantQuestionGreek",
+            "learnerTask",
+            "completionSignal"
+          ],
+          properties: {
+            assistantMove: { type: "string" },
+            assistantQuestionGreek: { type: "string" },
+            learnerTask: { type: "string" },
+            completionSignal: { type: "string" }
+          }
+        }
+      },
       targetWords: {
         type: "array",
         minItems: 8,
@@ -397,11 +486,18 @@ async function generateScenario(knownWords) {
     "You generate a pre-planned voice lesson scenario for a Russian-speaking learner practicing Greek.",
     "Return strictly valid JSON matching the schema.",
     "The scenario must be random and concrete: choose a fresh everyday topic and a distinct fictional character.",
-    "All fields except starterGreek and targetWords must be written in Russian.",
+    "All fields except starterGreek, conversationPlan assistantQuestionGreek, and targetWords must be written in Russian.",
+    "topicBrief must describe only the setting and practical situation. Do not put behavior rules or prompt instructions into topicBrief.",
+    "Never instruct the character to speak Russian in any scenario field. The character's spoken replies are always Greek.",
     "starterGreek must be a short natural Greek opening line.",
+    "Create conversationPlan as a strict ordered plan that both speakers should follow.",
+    "conversationPlan[0].assistantQuestionGreek must be exactly the same as starterGreek.",
+    "Each conversationPlan item is exactly one short current question/prompt from the character plus the learner task needed before moving on.",
+    "The character must ask the current assistantQuestionGreek and wait for the learner's answer before advancing.",
+    "If the learner asks a side question, the character may answer it briefly in Greek with known words, then must ask the same current planned question again.",
     "starterGreek must fit the fictional character's role and invite the learner to act; it must not complete the learner's mission for them.",
     "In service encounters, the character must not say that they want or buy the item; the learner is the customer completing that action.",
-    "starterGreek and targetWords may use only exact Greek words from the known-word list.",
+    "starterGreek, conversationPlan assistantQuestionGreek, and targetWords may use only exact Greek words from the known-word list.",
     "The vocabulary constrains the fictional character, not the learner.",
     "Do not introduce Greek vocabulary outside the known-word list for the character."
   ].join("\n");
@@ -450,9 +546,17 @@ async function generateScenario(knownWords) {
   const text = extractResponseText(data);
   const scenario = JSON.parse(text);
   const allowed = new Set(knownWords.map((word) => normalizeGreekWord(word.greek)));
+  scenario.topicBrief = cleanScenarioBrief(scenario.topicBrief, scenario.topicTitle);
+  scenario.conversationPlan = normalizeConversationPlan(scenario, knownWords);
+  if (scenario.conversationPlan.length) {
+    scenario.starterGreek = scenario.conversationPlan[0].assistantQuestionGreek;
+  }
   const unknownStarterWords = getUnknownGreekWords(scenario.starterGreek, allowed);
   if (unknownStarterWords.length) {
     scenario.starterGreek = buildSafeStarter(knownWords);
+    if (scenario.conversationPlan[0]) {
+      scenario.conversationPlan[0].assistantQuestionGreek = scenario.starterGreek;
+    }
     scenario.validationNote =
       "Starter line was simplified locally because it contained a word outside the dictionary.";
   }
@@ -464,6 +568,95 @@ async function generateScenario(knownWords) {
   }
 
   return scenario;
+}
+
+function cleanScenarioBrief(topicBrief, topicTitle) {
+  const cleaned = String(topicBrief || "")
+    .replace(/[^.!?]*по-русски[^.!?]*[.!?]?/giu, "")
+    .replace(/[^.!?]*на русском[^.!?]*[.!?]?/giu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || String(topicTitle || "Короткая бытовая ситуация для разговора.").trim();
+}
+
+async function evaluateScenarioProgress({ scenario, currentStepIndex, transcript, recentDialogue }) {
+  const plan = Array.isArray(scenario.conversationPlan) ? scenario.conversationPlan : [];
+  const currentStep = plan[currentStepIndex] || plan[0] || {};
+  const schema = {
+    type: "object",
+    additionalProperties: false,
+    required: ["completesCurrentStep", "answerType", "reason"],
+    properties: {
+      completesCurrentStep: { type: "boolean" },
+      answerType: {
+        type: "string",
+        enum: ["answers_current_step", "side_question", "off_topic", "unclear"]
+      },
+      reason: { type: "string" }
+    }
+  };
+
+  const systemPrompt = [
+    "You judge progress in a strict Greek speaking drill for a Russian-speaking learner.",
+    "Return strictly valid JSON matching the schema.",
+    "Your only job is to decide whether the learner's latest utterance completes the CURRENT planned step.",
+    "Ignore grammar mistakes, casing, accents, and partial Latin transliteration when the intent is clear, for example Sai can mean τσάι.",
+    "Do not advance just because the learner said something plausible in the scenario.",
+    "A greeting alone does not complete a choice question.",
+    "For an A ή B question, the learner completes the step only if they choose A, choose B, clearly refuse, or give an answer that directly resolves that choice.",
+    "For a ναι ή όχι question, the learner completes the step only if they answer yes/no or directly state the requested preference.",
+    "If the learner repeats an answer from an earlier step while the current step asks something else, mark it incomplete.",
+    "If the learner asks a side question, mark it incomplete with answerType side_question.",
+    "Write reason in short Russian."
+  ].join("\n");
+
+  const userPrompt = [
+    `Topic: ${scenario.topicTitle}`,
+    `Learner mission: ${scenario.learnerMission}`,
+    "",
+    `Current step number: ${currentStepIndex + 1} of ${plan.length}`,
+    `Character move: ${currentStep.assistantMove || ""}`,
+    `Current character question: ${currentStep.assistantQuestionGreek || ""}`,
+    `Learner task for current step: ${currentStep.learnerTask || ""}`,
+    `Completion signal: ${currentStep.completionSignal || ""}`,
+    "",
+    recentDialogue ? `Recent dialogue:\n${recentDialogue}` : "Recent dialogue: none",
+    "",
+    `Latest learner utterance: ${transcript}`
+  ].join("\n");
+
+  const response = await fetch(`${OPENAI_BASE_URL}/responses`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${OPENAI_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      model: SCENARIO_MODEL,
+      reasoning: { effort: "low" },
+      input: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt }
+      ],
+      text: {
+        format: {
+          type: "json_schema",
+          name: "greek_lesson_progress",
+          strict: true,
+          schema
+        }
+      }
+    })
+  });
+
+  const data = await response.json().catch(async () => ({
+    raw: await response.text()
+  }));
+  if (!response.ok) {
+    throw new Error(`Не удалось обновить план: ${safeErrorText(JSON.stringify(data))}`);
+  }
+
+  return JSON.parse(extractResponseText(data));
 }
 
 async function importWordsWithSpikapotam(text, knownWords) {
@@ -603,6 +796,7 @@ async function translateWithSpikapotam(text) {
 function buildRealtimeInstructions(scenario, knownWords) {
   const allowedWords = knownWords.map((word) => word.greek).join(", ");
   const targetWords = scenario.targetWords.join(", ");
+  const planLines = formatConversationPlan(scenario.conversationPlan);
 
   return [
     "Ты строгий голосовой преподаватель греческого языка для русскоязычного пользователя.",
@@ -615,16 +809,23 @@ function buildRealtimeInstructions(scenario, knownWords) {
     "",
     "Режим ответа:",
     "- Голосом говори только по-гречески.",
-    "- Греческие голосовые ответы должны быть короткими: один вопрос или одна реплика.",
+    "- Греческие голосовые ответы должны быть короткими: обычно один вопрос или одна реплика.",
+    "- Если отвечаешь на побочный вопрос ученика, можно сказать короткий ответ и сразу повторить текущий вопрос.",
     "- Не произноси русские исправления голосом.",
     "- Для текстовой модальности пиши только по-русски: разбор речи ученика полными формулировками.",
     "",
     "Ведение диалога:",
+    "- У диалога есть строгий план. Следуй шагам по порядку.",
+    "- В каждый момент есть текущий шаг плана и текущий вопрос собеседника.",
+    "- Сначала задай вопрос текущего шага и жди ответ ученика.",
+    "- Не переходи к следующему шагу, пока ответ ученика не закрывает условие текущего шага.",
+    "- Если ученик задал побочный вопрос или сказал что-то не по шагу, ответь одной короткой греческой фразой и снова задай текущий вопрос.",
+    "- Не выполняй задание ученика за него: ученик сам должен попросить, уточнить, спросить или ответить.",
     "- Первая греческая реплика используется только один раз в самом начале тренировки.",
     "- После ответа пользователя продолжай сцену, а не начинай ее заново.",
     "- Не повторяй приветствие и не говори снова καλημέρα или γεια, если приветствие уже было.",
     "- Не повторяй свою предыдущую греческую реплику дословно.",
-    "- Каждой новой голосовой репликой делай следующий маленький шаг сцены: уточни выбор, подтверди, предложи вариант или задай простой вопрос по заданию пользователя.",
+    "- Каждой новой голосовой репликой держись текущего шага сцены: уточни выбор, подтверди, предложи вариант или задай простой вопрос только в рамках этого шага.",
     "",
     "Тон проверки:",
     "- Относись критично к правильности речи пользователя.",
@@ -638,17 +839,144 @@ function buildRealtimeInstructions(scenario, knownWords) {
     "",
     "Сценарий тренировки:",
     `- Тема: ${scenario.topicTitle}`,
-    `- Ситуация: ${scenario.topicBrief}`,
     `- Собеседник: ${scenario.characterName}, ${scenario.characterRole}`,
     `- Характер: ${scenario.characterPersonality}`,
     `- Задание пользователя: ${scenario.learnerMission}`,
     `- Целевые слова: ${targetWords}`,
-    `- Первая греческая реплика: ${scenario.starterGreek}`
+    `- Первая греческая реплика: ${scenario.starterGreek}`,
+    "",
+    "Строгий план разговора:",
+    planLines
   ].join("\n");
 }
 
-function buildSafeStarter(knownWords) {
+function normalizeConversationPlan(scenario, knownWords) {
   const allowed = new Set(knownWords.map((word) => normalizeGreekWord(word.greek)));
+  const fallbackPlan = buildFallbackConversationPlan(scenario, knownWords);
+  const rawPlan = Array.isArray(scenario.conversationPlan) ? scenario.conversationPlan : [];
+  const normalizedPlan = rawPlan
+    .map((step, index) => normalizeConversationPlanStep(step, index, allowed, fallbackPlan))
+    .filter(Boolean)
+    .slice(0, 7);
+
+  const plan = normalizedPlan.length >= 4 ? normalizedPlan : fallbackPlan;
+  if (!plan[0]?.assistantQuestionGreek) {
+    plan[0].assistantQuestionGreek = buildSafeStarter(knownWords);
+  }
+  return plan;
+}
+
+function normalizeConversationPlanStep(step, index, allowed, fallbackPlan) {
+  if (!step || typeof step !== "object") return null;
+  const fallback = fallbackPlan[index] || fallbackPlan.at(-1);
+  const question = String(step.assistantQuestionGreek || "").trim();
+  const assistantQuestionGreek =
+    question && !getUnknownGreekWords(question, allowed).length
+      ? question
+      : fallback.assistantQuestionGreek;
+
+  return {
+    assistantMove: planTextOrFallback(step.assistantMove, fallback.assistantMove),
+    assistantQuestionGreek,
+    learnerTask: planTextOrFallback(step.learnerTask, fallback.learnerTask),
+    completionSignal: planTextOrFallback(step.completionSignal, fallback.completionSignal)
+  };
+}
+
+function planTextOrFallback(value, fallback) {
+  const text = String(value || "").trim();
+  return text || fallback;
+}
+
+function buildFallbackConversationPlan(scenario, knownWords) {
+  const starter = buildSafeStarter(knownWords);
+  const quantityQuestion = findKnownPhrase(knownWords, [
+    ["Ένα", "ή", "δύο"],
+    ["ένα", "ή", "δύο"],
+    ["Πόσο"],
+    ["Ναι", "ή", "όχι"]
+  ]);
+  const confirmQuestion = findKnownPhrase(knownWords, [
+    ["Ναι", "ή", "όχι"],
+    ["Πόσο"],
+    ["Εντάξει"]
+  ]);
+  const priceQuestion = findKnownPhrase(knownWords, [
+    ["Πόσο"],
+    ["Ναι", "ή", "όχι"],
+    ["Ευχαριστώ"]
+  ]);
+  const closeQuestion = findKnownPhrase(knownWords, [
+    ["Ευχαριστώ"],
+    ["Καλά"],
+    ["Ναι", "ή", "όχι"]
+  ]);
+
+  return [
+    {
+      assistantMove: "Открыть сцену и пригласить ученика начать.",
+      assistantQuestionGreek: starter,
+      learnerTask: "Поздороваться и начать разговор по сценарию.",
+      completionSignal: "Ученик поздоровался или назвал первую просьбу."
+    },
+    {
+      assistantMove: "Уточнить количество или выбор.",
+      assistantQuestionGreek: quantityQuestion,
+      learnerTask: "Сказать, что нужно, и назвать количество, если собеседник спрашивает.",
+      completionSignal: "Ученик назвал предмет, действие или количество."
+    },
+    {
+      assistantMove: "Проверить, всё ли верно.",
+      assistantQuestionGreek: confirmQuestion,
+      learnerTask: "Подтвердить или исправить заказ простыми словами.",
+      completionSignal: "Ученик ответил да, нет или уточнил просьбу."
+    },
+    {
+      assistantMove: "Дать ученику возможность спросить финальную деталь.",
+      assistantQuestionGreek: priceQuestion,
+      learnerTask: "Спросить цену, место, время или другую нужную деталь по сценарию.",
+      completionSignal: "Ученик задал вопрос или попросил завершить действие."
+    },
+    {
+      assistantMove: "Закрыть сцену.",
+      assistantQuestionGreek: closeQuestion,
+      learnerTask: "Поблагодарить и завершить разговор.",
+      completionSignal: "Ученик поблагодарил или попрощался."
+    }
+  ];
+}
+
+function findKnownPhrase(knownWords, candidates) {
+  const knownByKey = new Map(
+    knownWords.map((word) => [normalizeGreekWord(word.greek), word.greek])
+  );
+  const phrase = candidates.find((parts) =>
+    parts.every((part) => knownByKey.has(normalizeGreekWord(part)))
+  );
+  if (phrase) {
+    return `${phrase.map((part) => knownByKey.get(normalizeGreekWord(part))).join(" ")};`;
+  }
+  return buildSafeStarter(knownWords);
+}
+
+function formatConversationPlan(plan = []) {
+  if (!Array.isArray(plan) || !plan.length) return "- План не задан.";
+  return plan
+    .map((step, index) =>
+      [
+        `${index + 1}. Цель собеседника: ${step.assistantMove}`,
+        `   Вопрос собеседника: ${step.assistantQuestionGreek}`,
+        `   Задача ученика: ${step.learnerTask}`,
+        `   Переход дальше только если: ${step.completionSignal}`
+      ].join("\n")
+    )
+    .join("\n");
+}
+
+function buildSafeStarter(knownWords) {
+  const knownByKey = new Map(
+    knownWords.map((word) => [normalizeGreekWord(word.greek), word.greek])
+  );
   const starters = [
     ["Γεια", "σου"],
     ["Γεια", "σας"],
@@ -656,8 +984,12 @@ function buildSafeStarter(knownWords) {
     ["Τι", "κάνεις"],
     ["Πώς", "είσαι"]
   ];
-  const starter = starters.find((parts) => parts.every((part) => allowed.has(normalizeGreekWord(part))));
-  if (starter) return starter.join(" ") + ";";
+  const starter = starters.find((parts) =>
+    parts.every((part) => knownByKey.has(normalizeGreekWord(part)))
+  );
+  if (starter) {
+    return `${starter.map((part) => knownByKey.get(normalizeGreekWord(part))).join(" ")};`;
+  }
   return knownWords.slice(0, 4).map((word) => word.greek).join(" ");
 }
 
@@ -691,6 +1023,12 @@ function cleanupScenarioStore() {
       scenarioStore.delete(id);
     }
   }
+}
+
+function clampInteger(value, min, max) {
+  const number = Number.parseInt(value, 10);
+  if (!Number.isFinite(number)) return min;
+  return Math.min(max, Math.max(min, number));
 }
 
 function getUnknownGreekWords(text, allowed) {
