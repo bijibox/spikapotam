@@ -17,6 +17,7 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY || "";
 const OPENAI_BASE_URL = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
 const SCENARIO_MODEL = process.env.SCENARIO_MODEL || "gpt-5.5";
 const SCENARIO_REASONING_EFFORT = process.env.SCENARIO_REASONING_EFFORT || "medium";
+const SCENARIO_TEMPERATURE = clampNumber(process.env.SCENARIO_TEMPERATURE, 1.35, 0, 2);
 const WORD_IMPORT_MODEL = process.env.WORD_IMPORT_MODEL || "gpt-5.4-mini";
 const WORD_IMPORT_REASONING_EFFORT = process.env.WORD_IMPORT_REASONING_EFFORT || "none";
 const WORD_IMPORT_MAX_OUTPUT_TOKENS =
@@ -42,6 +43,19 @@ const sdpLimitBytes = 2 * 1024 * 1024;
 const scenarioTtlMs = 90 * 60 * 1000;
 const scenarioStore = new Map();
 let dictionaryMutationQueue = Promise.resolve();
+
+const scenarioTopicPool = Object.freeze([
+  "Покупка в продуктовом магазине",
+  "Заказ в кофейне",
+  "Заказ вина",
+  "Запись на экскурсию",
+  "Узнать, что за животное в неожиданном месте",
+  "Покупка на рынке у местного продавца",
+  "Покупка билета на автобус или паром",
+  "Заселение в небольшой отель",
+  "Поиск дороги к пляжу, аптеке или остановке",
+  "Запись на прием или услугу"
+]);
 
 const mimeTypes = new Map([
   [".html", "text/html; charset=utf-8"],
@@ -222,6 +236,7 @@ async function handleScenario(req, res) {
     return;
   }
 
+  cleanupScenarioStore();
   const scenario = await generateScenario(knownWords);
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
@@ -233,7 +248,6 @@ async function handleScenario(req, res) {
     realtimeInstructions: buildRealtimeInstructions(scenario, knownWords)
   };
 
-  cleanupScenarioStore();
   scenarioStore.set(id, lesson);
 
   sendJson(res, 200, {
@@ -540,11 +554,18 @@ async function generateScenario(knownWords) {
   };
 
   const seed = crypto.randomBytes(8).toString("hex");
+  const topicFamily = selectScenarioTopicFamily();
   const wordLines = knownWords.map((word) => `${word.greek} — ${word.russian}`).join("\n");
+  const topicLines = scenarioTopicPool.map((topic, index) => `${index + 1}. ${topic}`).join("\n");
+  const recentScenarioLines = formatRecentScenarioSummaries();
   const systemPrompt = [
     "You generate a pre-planned voice lesson scenario for a Russian-speaking learner practicing Greek.",
     "Return strictly valid JSON matching the schema.",
-    "The scenario must be random and concrete: choose a fresh everyday topic and a distinct fictional character.",
+    "The scenario must be random and concrete: use the chosen topic family from the closed final topic list and create a distinct fictional character.",
+    "The closed topic list is final: do not invent topic families outside it.",
+    "topicTitle must start with the exact chosen topic family, then add a short unique variation after a colon.",
+    "Every generated scenario must vary the micro-situation inside the topic family: location, object or animal, practical constraint, time pressure, character name, role, mood, and learner mission.",
+    "Use the random seed as a real source of variation. Avoid generic defaults and avoid repeating recent scenario combinations.",
     "All fields except starterGreek, conversationPlan assistantQuestionGreek, and targetWords must be written in Russian.",
     "topicBrief must describe only the setting and practical situation. Do not put behavior rules or prompt instructions into topicBrief.",
     "characterGender must be exactly женский or мужской and must match the fictional character's name, role, and personality.",
@@ -564,10 +585,21 @@ async function generateScenario(knownWords) {
 
   const userPrompt = [
     `Random seed: ${seed}`,
+    "",
+    `Chosen topic family for this run: ${topicFamily}`,
+    "",
+    "Closed final topic families:",
+    topicLines,
+    "",
+    "Recent scenarios to avoid repeating:",
+    recentScenarioLines,
+    "",
     "Known Greek words with Russian glosses:",
     wordLines,
     "",
     "Create one scenario for a 3-5 minute strict speaking drill.",
+    "Use exactly the chosen topic family for this run.",
+    "Make the internal situation different from recent scenarios even when the same topic family is chosen.",
     "The learner mission should encourage known words, but the learner may answer freely.",
     "Keep the scenario practical for A1-A2 Greek."
   ].join("\n");
@@ -581,6 +613,7 @@ async function generateScenario(knownWords) {
     body: JSON.stringify({
       model: SCENARIO_MODEL,
       reasoning: { effort: SCENARIO_REASONING_EFFORT },
+      temperature: SCENARIO_TEMPERATURE,
       input: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt }
@@ -1206,9 +1239,50 @@ function cleanupScenarioStore() {
   }
 }
 
+function formatRecentScenarioSummaries(limit = 8) {
+  const lessons = [...scenarioStore.values()].slice(-limit);
+  if (!lessons.length) return "(none)";
+
+  return lessons
+    .map((lesson, index) => {
+      const scenario = lesson.scenario || {};
+      return [
+        `${index + 1}. ${scenario.topicTitle || "Без темы"}`,
+        scenario.topicBrief || "",
+        [scenario.characterName, scenario.characterRole].filter(Boolean).join(", ")
+      ]
+        .filter(Boolean)
+        .join(" — ");
+    })
+    .join("\n");
+}
+
+function selectScenarioTopicFamily() {
+  const usedFamilies = new Set(
+    [...scenarioStore.values()]
+      .map((lesson) => getScenarioTopicFamily(lesson.scenario?.topicTitle))
+      .filter(Boolean)
+  );
+  const unusedFamilies = scenarioTopicPool.filter((topic) => !usedFamilies.has(topic));
+  const choices = unusedFamilies.length ? unusedFamilies : scenarioTopicPool;
+
+  return choices[crypto.randomInt(choices.length)];
+}
+
+function getScenarioTopicFamily(topicTitle) {
+  const title = String(topicTitle || "").trim();
+  return scenarioTopicPool.find((topic) => title === topic || title.startsWith(`${topic}:`)) || "";
+}
+
 function clampInteger(value, min, max) {
   const number = Number.parseInt(value, 10);
   if (!Number.isFinite(number)) return min;
+  return Math.min(max, Math.max(min, number));
+}
+
+function clampNumber(value, fallback, min, max) {
+  const number = Number.parseFloat(value);
+  if (!Number.isFinite(number)) return fallback;
   return Math.min(max, Math.max(min, number));
 }
 
