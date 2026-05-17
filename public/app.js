@@ -361,6 +361,7 @@ async function handleUserTranscript(transcript) {
     return;
   }
   const entry = addSpeechEntry("learner", value);
+  void updateSpokenWordCounts(value);
   const unknown = getUnknownGreekWords(transcript);
   const queued = queueUnknownWordsForImport(unknown);
   if (queued.length) {
@@ -1071,6 +1072,16 @@ async function removeWord(greek) {
   }
 }
 
+async function updateSpokenWordCounts(transcript) {
+  try {
+    const result = await postJson("/api/words/spoken", { transcript });
+    state.words = result.words || state.words;
+    renderWords();
+  } catch (error) {
+    addFeedback("Активный словарь", `Счётчики слов не обновлены: ${error.message}`, "warning");
+  }
+}
+
 function queueUnknownWordsForImport(words) {
   const queued = [];
   const pending = new Set(
@@ -1104,7 +1115,15 @@ function appendImportLines(words) {
 function renderWords() {
   const filter = els.wordSearchInput.value.trim().toLocaleLowerCase("ru-RU");
   const visibleWords = state.words.filter((word) => {
-    const haystack = `${word.greek} ${word.russian} ${word.tag}`.toLocaleLowerCase("ru-RU");
+    const haystack = [
+      word.greek,
+      word.russian,
+      word.tag,
+      formatWordAddedAt(word.addedAt),
+      formatSpokenCount(word.spokenCount)
+    ]
+      .join(" ")
+      .toLocaleLowerCase("ru-RU");
     return haystack.includes(filter);
   });
 
@@ -1118,15 +1137,45 @@ function renderWords() {
     greek.textContent = word.greek;
     const russian = document.createElement("span");
     russian.textContent = [word.russian, word.tag].filter(Boolean).join(" · ");
+    const meta = document.createElement("span");
+    meta.className = "word-meta";
+    meta.textContent = [
+      `добавлено ${formatWordAddedAt(word.addedAt)}`,
+      `сказано ${formatSpokenCount(word.spokenCount)}`
+    ].join(" · ");
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = "×";
     button.setAttribute("aria-label", `Удалить ${word.greek}`);
     button.addEventListener("click", () => removeWord(word.greek));
-    copy.append(greek, russian);
+    copy.append(greek, russian, meta);
     chip.append(copy, button);
     els.wordsList.append(chip);
   }
+}
+
+function formatWordAddedAt(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "неизвестно";
+  return date.toLocaleString("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  });
+}
+
+function formatSpokenCount(value) {
+  const count = Math.max(0, Number.parseInt(value, 10) || 0);
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  let unit = "раз";
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) {
+    unit = "раза";
+  }
+  return `${count} ${unit}`;
 }
 
 async function loadDictionary() {
