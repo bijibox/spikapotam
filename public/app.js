@@ -76,7 +76,10 @@ const state = {
   planProgressSerial: 0,
   lastPlanProgress: null,
   assistantTranslationSource: "",
-  assistantTranslationText: ""
+  assistantTranslationText: "",
+  assistantTranslationPending: null,
+  assistantTranslationFailed: false,
+  translationCache: new Map()
 };
 
 init();
@@ -99,6 +102,7 @@ function bindEvents() {
     state.audioTranscriptBuffers.clear();
     state.reviewEntries.clear();
     state.pendingReviewEntryIds = [];
+    state.translationCache.clear();
   });
   els.resetWordsButton.addEventListener("click", () => loadDictionary());
   els.addWordButton.addEventListener("click", addWordsFromImport);
@@ -139,8 +143,6 @@ async function withModelRequest(task) {
 function syncControls() {
   const modelBusy = isModelBusy();
   const realtimeActive = hasRealtimeSession();
-  const assistantText = els.assistantTranscript.textContent.trim();
-  const canTranslateAssistant = hasAssistantText(assistantText);
 
   els.newConversationButton.disabled =
     state.creatingScenario || state.startingRealtime || modelBusy;
@@ -167,35 +169,14 @@ function syncControls() {
   els.addWordButton.setAttribute("aria-busy", String(state.importingWords));
   els.addWordButton.textContent = state.importingWords ? "Добавление" : COPY.buttons.addWords;
 
-  els.translateAssistantButton.disabled =
-    state.translatingAssistant || modelBusy || !canTranslateAssistant;
-  els.translateAssistantButton.setAttribute("aria-busy", String(state.translatingAssistant));
-  if (state.translatingAssistant) {
-    els.translateAssistantButton.textContent = "Перевожу";
-  } else {
-    els.translateAssistantButton.textContent = els.assistantTranslation.hidden
-      ? COPY.buttons.showTranslation
-      : COPY.buttons.hideTranslation;
-  }
-
+  updateAssistantTranslationButton(modelBusy);
   syncJournalTranslationButtons(modelBusy);
   syncWordRemoveButtons(modelBusy);
 }
 
 function syncJournalTranslationButtons(modelBusy = isModelBusy()) {
   for (const entry of state.journalEntries.values()) {
-    if (!entry.translateButton) continue;
-    const translating = state.translatingJournalEntryIds.has(entry.id);
-    entry.translateButton.disabled =
-      translating || modelBusy || !hasTranslatableText(entry.text);
-    entry.translateButton.setAttribute("aria-busy", String(translating));
-    if (translating) {
-      entry.translateButton.textContent = "Перевожу";
-    } else {
-      entry.translateButton.textContent = entry.translationNode.hidden
-        ? COPY.buttons.showTranslation
-        : COPY.buttons.hideTranslation;
-    }
+    updateJournalTranslationButton(entry, modelBusy);
   }
 }
 
@@ -262,7 +243,7 @@ function renderScenario(scenario) {
   );
   renderLearnerChecklist(scenario.conversationPlan);
   els.userTranscript.textContent = EMPTY_TRANSCRIPT;
-  setAssistantTranscript(scenario.starterGreek || EMPTY_TRANSCRIPT);
+  setAssistantTranscript(scenario.starterGreek || EMPTY_TRANSCRIPT, { prefetch: true });
 }
 
 function resetPlanProgress(scenario) {
@@ -527,6 +508,7 @@ async function handleUserTranscript(transcript) {
   }
   const entry = addSpeechEntry("learner", value);
   void updateSpokenWordCounts(value);
+  prefetchJournalTranslation(entry);
   const unknown = getUnknownGreekWords(transcript);
   const queued = queueUnknownWordsForImport(unknown);
   if (queued.length) {
@@ -874,37 +856,40 @@ function captureResponseDone(event) {
         const audioEntryKey = state.audioEntries.has(responseId) ? responseId : outputId;
         const entry = ensureAssistantJournalEntry(audioEntryKey);
         updateJournalEntryText(entry.id, content.transcript);
-        setAssistantTranscript(content.transcript);
+        setAssistantTranscript(content.transcript, { prefetch: true });
         validateAssistantWords(content.transcript, entry.id);
+        prefetchJournalTranslation(entry);
       }
     }
   }
 }
 
-function setAssistantTranscript(text) {
+function setAssistantTranscript(text, options = {}) {
   const value = cleanTranscriptText(text) || EMPTY_TRANSCRIPT;
   els.assistantTranscript.textContent = value;
 
   if (state.assistantTranslationSource !== value) {
     state.assistantTranslationSource = value;
     state.assistantTranslationText = "";
+    state.assistantTranslationPending = null;
+    state.assistantTranslationFailed = false;
     els.assistantTranslation.textContent = "";
     els.assistantTranslation.hidden = true;
     els.translateAssistantButton.textContent = COPY.buttons.showTranslation;
   }
 
+  if (options.prefetch) prefetchAssistantTranslation(value);
   syncControls();
 }
 
 async function toggleAssistantTranslation() {
-  if (state.translatingAssistant || isModelBusy()) return;
-
   const source = els.assistantTranscript.textContent.trim();
-  if (!hasAssistantText(source)) return;
+  const ownPending =
+    state.assistantTranslationSource === source && state.assistantTranslationPending;
+  if ((isModelBusy() && !ownPending) || !hasAssistantText(source)) return;
 
   if (!els.assistantTranslation.hidden) {
     els.assistantTranslation.hidden = true;
-    els.translateAssistantButton.textContent = COPY.buttons.showTranslation;
     syncControls();
     return;
   }
@@ -914,18 +899,13 @@ async function toggleAssistantTranslation() {
     return;
   }
 
-  state.translatingAssistant = true;
-  syncControls();
+  const pending = loadAssistantTranslation(source);
   try {
-    const result = await withModelRequest(() => postJson("/api/translate", { text: source }));
-    state.assistantTranslationSource = source;
-    state.assistantTranslationText = result.translation || "";
-    showAssistantTranslation();
+    await pending;
+    if (state.assistantTranslationSource === source) showAssistantTranslation();
   } catch (error) {
     addFeedback("Перевод", error.message, "error");
-    els.translateAssistantButton.textContent = COPY.buttons.showTranslation;
   } finally {
-    state.translatingAssistant = false;
     syncControls();
   }
 }
@@ -934,6 +914,75 @@ function showAssistantTranslation() {
   els.assistantTranslation.textContent = state.assistantTranslationText || "";
   els.assistantTranslation.hidden = false;
   syncControls();
+}
+
+function prefetchAssistantTranslation(source) {
+  const value = cleanTranscriptText(source);
+  if (!hasAssistantText(value)) return;
+  loadAssistantTranslation(value).catch(() => {});
+}
+
+function loadAssistantTranslation(source) {
+  const value = cleanTranscriptText(source);
+  if (!hasAssistantText(value)) return Promise.resolve("");
+  if (state.assistantTranslationSource === value && state.assistantTranslationText) {
+    return Promise.resolve(state.assistantTranslationText);
+  }
+  if (state.assistantTranslationSource === value && state.assistantTranslationPending) {
+    return state.assistantTranslationPending;
+  }
+
+  state.assistantTranslationSource = value;
+  state.assistantTranslationFailed = false;
+  const pending = getTranslation(value)
+    .then((translation) => {
+      if (state.assistantTranslationSource !== value) return translation;
+      state.assistantTranslationText = translation;
+      if (!els.assistantTranslation.hidden) {
+        els.assistantTranslation.textContent = translation;
+      }
+      return translation;
+    })
+    .catch((error) => {
+      if (state.assistantTranslationSource === value) {
+        state.assistantTranslationFailed = true;
+      }
+      throw error;
+    })
+    .finally(() => {
+      if (state.assistantTranslationPending === pending) {
+        state.assistantTranslationPending = null;
+        syncControls();
+      }
+    });
+  state.assistantTranslationPending = pending;
+  syncControls();
+  return pending;
+}
+
+function updateAssistantTranslationButton(modelBusy = isModelBusy()) {
+  const source = els.assistantTranscript.textContent.trim();
+  if (!hasAssistantText(source)) {
+    els.translateAssistantButton.disabled = true;
+    els.translateAssistantButton.setAttribute("aria-busy", "false");
+    els.translateAssistantButton.textContent = COPY.buttons.showTranslation;
+    return;
+  }
+  const hasPending = state.assistantTranslationSource === source && state.assistantTranslationPending;
+  if (hasPending) {
+    els.translateAssistantButton.disabled = true;
+    els.translateAssistantButton.setAttribute("aria-busy", "true");
+    els.translateAssistantButton.textContent = "Перевожу";
+    return;
+  }
+  const hasTranslation =
+    state.assistantTranslationSource === source && state.assistantTranslationText;
+  const hasFailed = state.assistantTranslationSource === source && state.assistantTranslationFailed;
+  els.translateAssistantButton.disabled = modelBusy || !(hasTranslation || hasFailed);
+  els.translateAssistantButton.setAttribute("aria-busy", "false");
+  els.translateAssistantButton.textContent = els.assistantTranslation.hidden
+    ? COPY.buttons.showTranslation
+    : COPY.buttons.hideTranslation;
 }
 
 function hasAssistantText(text) {
@@ -954,8 +1003,9 @@ function finishAssistantTranscript(event) {
   const entry = ensureAssistantJournalEntry(responseId);
   const transcript = event.transcript || state.audioTranscriptBuffers.get(responseId) || "";
   updateJournalEntryText(entry.id, transcript);
-  setAssistantTranscript(transcript);
+  setAssistantTranscript(transcript, { prefetch: true });
   validateAssistantWords(transcript, entry.id);
+  prefetchJournalTranslation(entry);
   state.audioTranscriptBuffers.delete(responseId);
   if (responseId === "assistant-audio-current") {
     state.audioEntries.delete(responseId);
@@ -1114,6 +1164,8 @@ function createJournalEntry({ id, role, title = "", text = "", tone = "normal", 
     translateButton: null,
     translationSource: "",
     translationText: "",
+    translationPending: null,
+    translationFailed: false,
     reviewRaw: "",
     reviewNode: null,
     reviewText: null,
@@ -1156,6 +1208,8 @@ function updateJournalEntryText(entryId, text) {
   if (entry.translationSource !== value) {
     entry.translationSource = value;
     entry.translationText = "";
+    entry.translationPending = null;
+    entry.translationFailed = false;
     entry.translationNode.textContent = "";
     entry.translationNode.hidden = true;
     if (entry.translateButton) {
@@ -1169,14 +1223,13 @@ function updateJournalEntryText(entryId, text) {
 async function toggleJournalTranslation(entryId) {
   const entry = state.journalEntries.get(entryId);
   if (!entry || !entry.translateButton) return;
-  if (state.translatingJournalEntryIds.has(entryId) || isModelBusy()) return;
 
   const source = entry.text.trim();
-  if (!hasTranslatableText(source)) return;
+  const ownPending = entry.translationSource === source && entry.translationPending;
+  if ((isModelBusy() && !ownPending) || !hasTranslatableText(source)) return;
 
   if (!entry.translationNode.hidden) {
     entry.translationNode.hidden = true;
-    entry.translateButton.textContent = COPY.buttons.showTranslation;
     syncControls();
     return;
   }
@@ -1186,18 +1239,13 @@ async function toggleJournalTranslation(entryId) {
     return;
   }
 
-  state.translatingJournalEntryIds.add(entryId);
-  syncControls();
+  const pending = loadJournalTranslation(entry, source);
   try {
-    const result = await withModelRequest(() => postJson("/api/translate", { text: source }));
-    entry.translationSource = source;
-    entry.translationText = result.translation || "";
-    showJournalTranslation(entry);
+    await pending;
+    if (entry.translationSource === source) showJournalTranslation(entry);
   } catch (error) {
     addFeedback("Перевод", error.message, "error");
-    entry.translateButton.textContent = COPY.buttons.showTranslation;
   } finally {
-    state.translatingJournalEntryIds.delete(entryId);
     syncControls();
   }
 }
@@ -1206,6 +1254,76 @@ function showJournalTranslation(entry) {
   entry.translationNode.textContent = entry.translationText || "";
   entry.translationNode.hidden = false;
   syncControls();
+}
+
+function prefetchJournalTranslation(entry) {
+  if (!entry?.translateButton) return;
+  const source = entry.text.trim();
+  if (!hasTranslatableText(source)) return;
+  loadJournalTranslation(entry, source).catch(() => {});
+}
+
+function loadJournalTranslation(entry, source) {
+  const value = cleanTranscriptText(source);
+  if (!hasTranslatableText(value)) return Promise.resolve("");
+  if (entry.translationSource === value && entry.translationText) {
+    return Promise.resolve(entry.translationText);
+  }
+  if (entry.translationSource === value && entry.translationPending) {
+    return entry.translationPending;
+  }
+
+  entry.translationSource = value;
+  entry.translationFailed = false;
+  const pending = getTranslation(value)
+    .then((translation) => {
+      if (entry.translationSource !== value) return translation;
+      entry.translationText = translation;
+      if (!entry.translationNode.hidden) {
+        entry.translationNode.textContent = translation;
+      }
+      return translation;
+    })
+    .catch((error) => {
+      if (entry.translationSource === value) {
+        entry.translationFailed = true;
+      }
+      throw error;
+    })
+    .finally(() => {
+      if (entry.translationPending === pending) {
+        entry.translationPending = null;
+        syncControls();
+      }
+    });
+  entry.translationPending = pending;
+  syncControls();
+  return pending;
+}
+
+function updateJournalTranslationButton(entry, modelBusy = isModelBusy()) {
+  if (!entry?.translateButton) return;
+  const source = entry.text.trim();
+  if (!hasTranslatableText(source)) {
+    entry.translateButton.disabled = true;
+    entry.translateButton.setAttribute("aria-busy", "false");
+    entry.translateButton.textContent = COPY.buttons.showTranslation;
+    return;
+  }
+  const hasPending = entry.translationSource === source && entry.translationPending;
+  if (hasPending) {
+    entry.translateButton.disabled = true;
+    entry.translateButton.setAttribute("aria-busy", "true");
+    entry.translateButton.textContent = "Перевожу";
+    return;
+  }
+  const hasTranslation = entry.translationSource === source && entry.translationText;
+  const hasFailed = entry.translationSource === source && entry.translationFailed;
+  entry.translateButton.disabled = modelBusy || !(hasTranslation || hasFailed);
+  entry.translateButton.setAttribute("aria-busy", "false");
+  entry.translateButton.textContent = entry.translationNode.hidden
+    ? COPY.buttons.showTranslation
+    : COPY.buttons.hideTranslation;
 }
 
 function ensureJournalReview(entry) {
@@ -1528,6 +1646,30 @@ async function postJson(url, payload) {
     body: JSON.stringify(payload)
   });
   return parseJsonResponse(response);
+}
+
+function getTranslation(source) {
+  const text = cleanTranscriptText(source);
+  if (!hasTranslatableText(text)) return Promise.resolve("");
+
+  const cached = state.translationCache.get(text);
+  if (cached && Object.prototype.hasOwnProperty.call(cached, "text")) {
+    return Promise.resolve(cached.text);
+  }
+  if (cached?.promise) return cached.promise;
+
+  const promise = postJson("/api/translate", { text })
+    .then((result) => {
+      const translation = result.translation || "";
+      state.translationCache.set(text, { text: translation });
+      return translation;
+    })
+    .catch((error) => {
+      state.translationCache.delete(text);
+      throw error;
+    });
+  state.translationCache.set(text, { promise });
+  return promise;
 }
 
 async function parseJsonResponse(response) {

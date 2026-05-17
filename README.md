@@ -29,6 +29,9 @@ PORT=5173
 WORD_IMPORT_MODEL=gpt-5.4-mini
 WORD_IMPORT_REASONING_EFFORT=none
 WORD_IMPORT_MAX_OUTPUT_TOKENS=2400
+TRANSLATION_MODEL=gpt-5.4-mini
+TRANSLATION_REASONING_EFFORT=none
+TRANSLATION_MAX_OUTPUT_TOKENS=160
 ```
 
 API key используется только сервером. Браузер не получает ключ.
@@ -40,3 +43,5 @@ API key используется только сервером. Браузер �
 Приложение читает его через backend. Добавление, удаление и счётчики произнесённых слов в интерфейсе сразу обновляют этот файл.
 
 Для импорта слов используется отдельная быстрая модель `WORD_IMPORT_MODEL`. Чтобы не передавать профиль reasoning, установите `WORD_IMPORT_REASONING_EFFORT=off`; любое другое значение будет передано как `reasoning.effort`.
+
+Для переводов используется отдельная быстрая модель `TRANSLATION_MODEL`.
