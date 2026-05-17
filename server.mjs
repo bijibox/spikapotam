@@ -169,7 +169,7 @@ function mergeDictionaryWords(existingWords, importedWords) {
 async function handleScenario(req, res) {
   if (!OPENAI_API_KEY) {
     sendJson(res, 401, {
-      error: "Для создания сценария нужен OPENAI_API_KEY."
+      error: "Для создания сценария нужен ключ OpenAI."
     });
     return;
   }
@@ -210,7 +210,7 @@ async function handleScenario(req, res) {
 async function handleWordImport(req, res) {
   if (!OPENAI_API_KEY) {
     sendJson(res, 401, {
-      error: "Для добавления слов нужен OPENAI_API_KEY."
+      error: "Для добавления слов нужен ключ OpenAI."
     });
     return;
   }
@@ -253,7 +253,7 @@ async function handleWordRemove(req, res) {
 async function handleTranslation(req, res) {
   if (!OPENAI_API_KEY) {
     sendJson(res, 401, {
-      error: "Для перевода нужен OPENAI_API_KEY."
+      error: "Для перевода нужен ключ OpenAI."
     });
     return;
   }
@@ -276,7 +276,7 @@ async function handleTranslation(req, res) {
 async function handleRealtimeSession(req, res, scenarioId) {
   if (!OPENAI_API_KEY) {
     sendJson(res, 401, {
-      error: "Для голосовой тренировки нужен OPENAI_API_KEY."
+      error: "Для голосовой тренировки нужен ключ OpenAI."
     });
     return;
   }
@@ -399,6 +399,8 @@ async function generateScenario(knownWords) {
     "The scenario must be random and concrete: choose a fresh everyday topic and a distinct fictional character.",
     "All fields except starterGreek and targetWords must be written in Russian.",
     "starterGreek must be a short natural Greek opening line.",
+    "starterGreek must fit the fictional character's role and invite the learner to act; it must not complete the learner's mission for them.",
+    "In service encounters, the character must not say that they want or buy the item; the learner is the customer completing that action.",
     "starterGreek and targetWords may use only exact Greek words from the known-word list.",
     "The vocabulary constrains the fictional character, not the learner.",
     "Do not introduce Greek vocabulary outside the known-word list for the character."
@@ -615,16 +617,24 @@ function buildRealtimeInstructions(scenario, knownWords) {
     "- Голосом говори только по-гречески.",
     "- Греческие голосовые ответы должны быть короткими: один вопрос или одна реплика.",
     "- Не произноси русские исправления голосом.",
-    "- Для текстовой модальности пиши только по-русски: компактные исправления и объяснения.",
+    "- Для текстовой модальности пиши только по-русски: разбор речи ученика полными формулировками.",
+    "",
+    "Ведение диалога:",
+    "- Первая греческая реплика используется только один раз в самом начале тренировки.",
+    "- После ответа пользователя продолжай сцену, а не начинай ее заново.",
+    "- Не повторяй приветствие и не говори снова καλημέρα или γεια, если приветствие уже было.",
+    "- Не повторяй свою предыдущую греческую реплику дословно.",
+    "- Каждой новой голосовой репликой делай следующий маленький шаг сцены: уточни выбор, подтверди, предложи вариант или задай простой вопрос по заданию пользователя.",
     "",
     "Тон проверки:",
     "- Относись критично к правильности речи пользователя.",
     "- Исправляй грамматику, выбор слова, порядок слов и согласование.",
-    "- Не хвали без причины. Если ошибок нет, коротко скажи: Нормально.",
+    "- Не хвали без причины. Если ошибок нет, прямо скажи, что фраза звучит естественно.",
     "",
-    "Формат русской текстовой подсказки:",
-    "Исправление: ... | Лучше: ... | Причина: ...",
-    "Пиши в одну короткую строку.",
+    "Формат русского текстового разбора:",
+    "- Пиши короткими строками без сокращений, символа | и многоточий.",
+    "- Используй заголовки: Что получилось, Что исправить, Как лучше сказать, Почему так.",
+    "- Пропускай строку, если в ней нечего сказать по делу.",
     "",
     "Сценарий тренировки:",
     `- Тема: ${scenario.topicTitle}`,

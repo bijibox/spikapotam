@@ -356,39 +356,138 @@ textarea:focus-visible {
   display: grid;
   align-content: start;
   flex: 1;
-  gap: 7px;
+  gap: 10px;
   min-height: 0;
   overflow: auto;
-  padding-right: 4px;
+  padding-right: 6px;
+  scroll-behavior: smooth;
 }
 
-.feedback-item {
+.feedback-list:empty::before {
+  content: "Журнал появится после первых реплик.";
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  color: var(--muted);
+  padding: 14px;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.journal-entry {
   border: 1px solid var(--line-soft);
-  border-left: 3px solid var(--accent);
+  border-left: 4px solid var(--accent);
   border-radius: 8px;
   background: var(--surface);
-  padding: 8px 10px;
+  padding: 12px;
 }
 
-.feedback-item.warning {
+.journal-entry--assistant {
+  border-left-color: var(--success);
+}
+
+.journal-entry--learner {
+  border-left-color: var(--accent);
+}
+
+.journal-entry--system {
+  border-left-color: #94a3b8;
+  background: var(--surface-soft);
+}
+
+.journal-entry--warning {
   border-left-color: var(--warning);
 }
 
-.feedback-item.error {
+.journal-entry--error {
   border-left-color: var(--danger);
 }
 
-.feedback-item strong {
-  display: block;
-  margin-bottom: 3px;
+.journal-entry-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.journal-entry-meta {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.journal-speaker {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 780;
+}
+
+.journal-time {
+  color: var(--muted);
   font-size: 12px;
 }
 
-.feedback-item p {
+.journal-actions {
+  flex: 0 0 auto;
+}
+
+.journal-text {
   margin: 0;
+  color: var(--ink);
+  font-size: 16px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.journal-text[hidden] {
+  display: none;
+}
+
+.journal-translation,
+.journal-note,
+.journal-review {
+  margin-top: 10px;
+  border-top: 1px solid var(--line-soft);
+  padding-top: 9px;
+}
+
+.journal-translation {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+
+.journal-translation[hidden] {
+  display: none;
+}
+
+.journal-note {
   color: var(--muted);
   font-size: 13px;
-  line-height: 1.35;
+  line-height: 1.4;
+}
+
+.journal-note--warning {
+  color: #8a5a12;
+}
+
+.journal-review strong {
+  display: block;
+  margin-bottom: 5px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 780;
+}
+
+.journal-review p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.45;
   white-space: pre-wrap;
 }
 

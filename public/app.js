@@ -30,17 +30,19 @@ const COPY = {
     createScenario: "Создать сценарий",
     addWords: "Добавить слова",
     startPractice: "Начать",
-    showTranslation: "Показать перевод",
+    showTranslation: "Перевод",
     hideTranslation: "Скрыть перевод"
   },
   status: {
-    inactive: "Не активна",
+    inactive: "Ожидает запуска",
     connecting: "Подключение",
     live: "Идёт тренировка",
     listening: "Слушает",
     processing: "Обрабатывает"
   }
 };
+
+const EMPTY_TRANSCRIPT = "Ожидает реплику";
 
 const state = {
   words: [],
@@ -49,8 +51,11 @@ const state = {
   dc: null,
   localStream: null,
   responseMeta: new Map(),
-  textNodes: new Map(),
-  audioTranscriptBuffer: "",
+  journalEntries: new Map(),
+  audioEntries: new Map(),
+  audioTranscriptBuffers: new Map(),
+  reviewEntries: new Map(),
+  pendingReviewEntryIds: [],
   assistantTranslationSource: "",
   assistantTranslationText: ""
 };
@@ -60,8 +65,7 @@ init();
 async function init() {
   bindEvents();
   refreshStatus();
-  const loaded = await loadDictionary();
-  if (loaded) addFeedback("Сервис", "Активный словарь загружен.");
+  await loadDictionary();
 }
 
 function bindEvents() {
@@ -70,7 +74,11 @@ function bindEvents() {
   els.stopButton.addEventListener("click", stopRealtime);
   els.clearFeedbackButton.addEventListener("click", () => {
     els.feedbackList.replaceChildren();
-    state.textNodes.clear();
+    state.journalEntries.clear();
+    state.audioEntries.clear();
+    state.audioTranscriptBuffers.clear();
+    state.reviewEntries.clear();
+    state.pendingReviewEntryIds = [];
   });
   els.resetWordsButton.addEventListener("click", loadDictionary);
   els.addWordButton.addEventListener("click", addWordsFromImport);
@@ -82,7 +90,9 @@ function bindEvents() {
 async function refreshStatus() {
   try {
     const status = await getJson("/api/status");
-    els.voiceDetail.textContent = status.hasOpenAIKey ? "Сервис готов" : "API-ключ не настроен";
+    els.voiceDetail.textContent = status.hasOpenAIKey
+      ? "Сервис готов"
+      : "Ключ OpenAI не настроен";
   } catch (error) {
     addFeedback("Ошибка", error.message, "error");
   }
@@ -119,8 +129,8 @@ function renderScenario(scenario) {
       return chip;
     })
   );
-  els.userTranscript.textContent = "...";
-  setAssistantTranscript(scenario.starterGreek || "...");
+  els.userTranscript.textContent = EMPTY_TRANSCRIPT;
+  setAssistantTranscript(scenario.starterGreek || EMPTY_TRANSCRIPT);
 }
 
 async function startRealtime() {
@@ -203,7 +213,7 @@ function updateConnectionState(connectionState) {
 function sendInitialGreeting() {
   const scenario = state.scenario?.scenario;
   if (!scenario) return;
-  state.audioTranscriptBuffer = "";
+  state.audioTranscriptBuffers.clear();
   sendRealtimeEvent({
     type: "response.create",
     response: {
@@ -227,7 +237,17 @@ function handleRealtimeMessage(message) {
   }
 
   if (event.type === "response.created" && event.response?.id) {
-    state.responseMeta.set(event.response.id, event.response.metadata || {});
+    const metadata = { ...(event.response.metadata || {}) };
+    if (
+      !metadata.journalEntryId &&
+      metadata.kind !== "greek_reply" &&
+      responseLooksLikeTextReview(event.response)
+    ) {
+      metadata.journalEntryId = state.pendingReviewEntryIds.shift();
+    } else if (metadata.journalEntryId) {
+      removePendingReviewEntry(metadata.journalEntryId);
+    }
+    state.responseMeta.set(event.response.id, metadata);
   }
 
   if (event.type === "input_audio_buffer.speech_started") {
@@ -243,25 +263,21 @@ function handleRealtimeMessage(message) {
   }
 
   if (event.type === "response.output_text.delta" || event.type === "response.text.delta") {
-    appendCorrectionDelta(event.response_id || event.item_id || "text", event.delta || "");
+    appendLearnerReview(event.response_id || event.item_id || "text", event.delta || "");
   }
 
   if (
     event.type === "response.output_audio_transcript.delta" ||
     event.type === "response.audio_transcript.delta"
   ) {
-    state.audioTranscriptBuffer += event.delta || "";
-    setAssistantTranscript(state.audioTranscriptBuffer || "...");
+    appendAssistantTranscriptDelta(event);
   }
 
   if (
     event.type === "response.output_audio_transcript.done" ||
     event.type === "response.audio_transcript.done"
   ) {
-    const transcript = event.transcript || state.audioTranscriptBuffer;
-    setAssistantTranscript(transcript || "...");
-    validateAssistantWords(transcript);
-    state.audioTranscriptBuffer = "";
+    finishAssistantTranscript(event);
     els.voiceState.textContent = COPY.status.live;
   }
 
@@ -276,55 +292,87 @@ function handleRealtimeMessage(message) {
 }
 
 function handleUserTranscript(transcript) {
-  els.userTranscript.textContent = transcript || "...";
+  const value = cleanTranscriptText(transcript);
+  els.userTranscript.textContent = value;
+  if (!value) {
+    els.userTranscript.textContent = EMPTY_TRANSCRIPT;
+    addFeedback("Речь не распознана", "Повторите фразу ещё раз.", "warning");
+    requestGreekReply();
+    return;
+  }
+  const entry = addSpeechEntry("learner", value);
   const unknown = getUnknownGreekWords(transcript);
   const queued = queueUnknownWordsForImport(unknown);
   if (queued.length) {
-    addFeedback(
-      "Активный словарь",
-      `В очередь добавления: ${queued.join(", ")}`,
+    setJournalNote(
+      entry.id,
+      `Новые слова перенесены в поле словаря: ${queued.join(", ")}`,
       "warning"
     );
   }
-  requestCorrection(transcript, queued);
+  requestCorrection(transcript, queued, entry.id);
   requestGreekReply();
 }
 
-function requestCorrection(transcript, queuedWords) {
+function requestCorrection(transcript, queuedWords, journalEntryId) {
   const allowedWords = state.words.map((word) => word.greek).join(", ");
-  sendRealtimeEvent({
+  const sent = sendRealtimeEvent({
     type: "response.create",
     response: {
       conversation: "none",
-      metadata: { kind: "correction" },
+      metadata: { kind: "learner_review", journalEntryId },
       output_modalities: ["text"],
       instructions: [
         "Ты строгий преподаватель греческого.",
-        "Ответь только по-русски и только текстом, максимально компактно.",
+        "Ответь только по-русски и только текстом.",
         `Фраза пользователя: ${transcript || "(нет распознанного текста)"}`,
         `Новые слова ждут добавления в словарь: ${queuedWords.length ? queuedWords.join(", ") : "нет"}`,
         `Текущий словарь пользователя: ${allowedWords}`,
         "Не считай новое слово ошибкой только потому, что оно новое.",
         "Проверь грамматику, форму, порядок слов и естественность.",
-        "Формат в одну строку до 180 символов:",
-        "Исправление: ... | Лучше: ... | Причина: ...",
-        "Греческий вариант в поле Лучше должен использовать текущий словарь."
+        "Сделай разбор в коротких строках с полными формулировками без сокращений, символа | и многоточий.",
+        "Используй такие заголовки, когда они уместны: Что получилось, Что исправить, Как лучше сказать, Почему так.",
+        "Если ошибок нет, прямо скажи, что фраза звучит естественно.",
+        "Греческий вариант в строке Как лучше сказать должен использовать текущий словарь."
       ].join("\n")
     }
   });
+  if (sent) state.pendingReviewEntryIds.push(journalEntryId);
 }
 
 function requestGreekReply() {
+  const scenario = state.scenario?.scenario;
+  const allowedWords = state.words.map((word) => word.greek).join(", ");
+  const targetWords = scenario?.targetWords?.join(", ") || "";
+  const recentDialogue = buildRecentDialogueContext();
   sendRealtimeEvent({
     type: "response.create",
     response: {
+      metadata: { kind: "greek_reply" },
       output_modalities: ["audio"],
       instructions: [
-        "Ответь пользователю голосом только на греческом.",
+        "Продолжай текущую сцену голосом только на греческом.",
         "Одна короткая реплика или один вопрос.",
+        "Не начинай сцену заново.",
+        "Не повторяй приветствие и не говори снова καλημέρα или γεια, если приветствие уже было.",
+        "Не повторяй свою предыдущую греческую реплику дословно.",
+        "Сделай следующий маленький шаг диалога: уточни выбор, подтверди, предложи вариант или задай простой вопрос по заданию пользователя.",
         "Используй только слова из текущего словаря пользователя.",
+        `Текущий словарь пользователя: ${allowedWords}`,
+        targetWords ? `Целевые слова сценария: ${targetWords}` : "",
+        scenario
+          ? [
+              "Контекст сцены:",
+              `Тема: ${scenario.topicTitle}`,
+              `Собеседник: ${scenario.characterName}, ${scenario.characterRole}`,
+              `Задание пользователя: ${scenario.learnerMission}`
+            ].join("\n")
+          : "",
+        recentDialogue ? `Последние реплики:\n${recentDialogue}` : "Последние реплики: пока нет.",
         "Не произноси русские исправления."
-      ].join("\n")
+      ]
+        .filter(Boolean)
+        .join("\n")
     }
   });
 }
@@ -350,7 +398,13 @@ function buildRealtimeInstructions() {
     "Пользователь может отвечать как умеет. Новые слова пользователя приложение помещает в очередь добавления словаря.",
     "Голосом говори только по-гречески, коротко: одна реплика или вопрос.",
     "Не произноси русские исправления голосом.",
-    "Текстом пиши только по-русски и компактно: Исправление: ... | Лучше: ... | Причина: ...",
+    "Первая греческая реплика используется только один раз в самом начале тренировки.",
+    "После ответа пользователя продолжай сцену, а не начинай ее заново.",
+    "Не повторяй приветствие и не говори снова καλημέρα или γεια, если приветствие уже было.",
+    "Не повторяй свою предыдущую греческую реплику дословно.",
+    "Каждой новой голосовой репликой делай следующий маленький шаг сцены: уточни выбор, подтверди, предложи вариант или задай простой вопрос по заданию пользователя.",
+    "Текстовый разбор пиши только по-русски, полными формулировками без сокращений, символа | и многоточий.",
+    "Для разбора используй строки: Что получилось, Что исправить, Как лучше сказать, Почему так.",
     "Критично исправляй грамматику, форму, порядок слов и естественность.",
     scenario
       ? [
@@ -365,26 +419,32 @@ function buildRealtimeInstructions() {
 }
 
 function sendRealtimeEvent(event) {
-  if (!state.dc || state.dc.readyState !== "open") return;
+  if (!state.dc || state.dc.readyState !== "open") return false;
   state.dc.send(JSON.stringify(event));
+  return true;
 }
 
 function captureResponseDone(event) {
+  const responseId = event.response?.id || "response";
   for (const output of event.response?.output || []) {
+    const outputId = output.id || responseId;
     for (const content of output.content || []) {
       if (content.type?.includes("text") && content.text) {
-        appendCorrectionDelta(event.response.id, content.text, { final: true });
+        appendLearnerReview(responseId, content.text, { final: true });
       }
       if (content.type?.includes("audio") && content.transcript) {
+        const audioEntryKey = state.audioEntries.has(responseId) ? responseId : outputId;
+        const entry = ensureAssistantJournalEntry(audioEntryKey);
+        updateJournalEntryText(entry.id, content.transcript);
         setAssistantTranscript(content.transcript);
-        validateAssistantWords(content.transcript);
+        validateAssistantWords(content.transcript, entry.id);
       }
     }
   }
 }
 
 function setAssistantTranscript(text) {
-  const value = String(text || "").trim() || "...";
+  const value = cleanTranscriptText(text) || EMPTY_TRANSCRIPT;
   els.assistantTranscript.textContent = value;
 
   if (state.assistantTranslationSource !== value) {
@@ -413,7 +473,7 @@ async function toggleAssistantTranslation() {
     return;
   }
 
-  setBusy(els.translateAssistantButton, true, "...");
+  setBusy(els.translateAssistantButton, true, "Перевожу");
   try {
     const result = await postJson("/api/translate", { text: source });
     state.assistantTranslationSource = source;
@@ -434,55 +494,337 @@ function showAssistantTranslation() {
 }
 
 function hasAssistantText(text) {
-  return Boolean(text && text !== "...");
+  return hasTranslatableText(text);
 }
 
-function appendCorrectionDelta(id, delta, options = {}) {
+function appendAssistantTranscriptDelta(event) {
+  const responseId = getRealtimeResponseId(event, "assistant-audio-current");
+  const entry = ensureAssistantJournalEntry(responseId);
+  const nextText = `${state.audioTranscriptBuffers.get(responseId) || ""}${event.delta || ""}`;
+  state.audioTranscriptBuffers.set(responseId, nextText);
+  updateJournalEntryText(entry.id, nextText);
+  setAssistantTranscript(nextText);
+}
+
+function finishAssistantTranscript(event) {
+  const responseId = getRealtimeResponseId(event, "assistant-audio-current");
+  const entry = ensureAssistantJournalEntry(responseId);
+  const transcript = event.transcript || state.audioTranscriptBuffers.get(responseId) || "";
+  updateJournalEntryText(entry.id, transcript);
+  setAssistantTranscript(transcript);
+  validateAssistantWords(transcript, entry.id);
+  state.audioTranscriptBuffers.delete(responseId);
+  if (responseId === "assistant-audio-current") {
+    state.audioEntries.delete(responseId);
+  }
+}
+
+function getRealtimeResponseId(event, fallback) {
+  return event.response_id || event.item_id || event.response?.id || fallback;
+}
+
+function responseLooksLikeTextReview(response) {
+  const modalities = response?.output_modalities || response?.modalities || [];
+  if (!Array.isArray(modalities) || !modalities.length) return true;
+  return modalities.includes("text") && !modalities.includes("audio");
+}
+
+function buildRecentDialogueContext(limit = 8) {
+  const lines = [];
+  for (const entry of state.journalEntries.values()) {
+    if (entry.role !== "assistant" && entry.role !== "learner") continue;
+    const text = cleanTranscriptText(entry.text);
+    if (!hasTranslatableText(text)) continue;
+    const speaker = entry.role === "assistant" ? "Собеседник" : "Пользователь";
+    lines.push(`${speaker}: ${text}`);
+  }
+
+  const currentAssistantText = cleanTranscriptText(els.assistantTranscript.textContent);
+  const currentAssistantLine = `Собеседник: ${currentAssistantText}`;
+  if (hasTranslatableText(currentAssistantText) && !lines.includes(currentAssistantLine)) {
+    const insertIndex = lines.at(-1)?.startsWith("Пользователь: ") ? lines.length - 1 : lines.length;
+    lines.splice(insertIndex, 0, currentAssistantLine);
+  }
+
+  return lines.slice(-limit).join("\n");
+}
+
+function removePendingReviewEntry(entryId) {
+  const index = state.pendingReviewEntryIds.indexOf(entryId);
+  if (index >= 0) state.pendingReviewEntryIds.splice(index, 1);
+}
+
+function ensureAssistantJournalEntry(responseId) {
+  let entryId = state.audioEntries.get(responseId);
+  let entry = entryId ? state.journalEntries.get(entryId) : null;
+  if (!entry) {
+    const created = addSpeechEntry("assistant", "");
+    entryId = created.id;
+    state.audioEntries.set(responseId, entryId);
+    return created;
+  }
+  return entry;
+}
+
+function appendLearnerReview(id, delta, options = {}) {
   if (!delta) return;
-  let node = state.textNodes.get(id);
-  if (!node && options.final) {
-    for (const existing of state.textNodes.values()) {
-      if (existing.querySelector("p")?.textContent === delta) return;
-    }
+  const meta = state.responseMeta.get(id) || {};
+  let entryId = meta.journalEntryId || state.reviewEntries.get(id);
+  let entry = state.journalEntries.get(entryId);
+  if (!entry) {
+    entry = addFeedback("Разбор речи", "", "normal");
+    state.reviewEntries.set(id, entry.id);
   }
-  if (!node) {
-    node = addFeedback("Исправление", "", "normal", id);
-    state.textNodes.set(id, node);
-  }
-  const paragraph = node.querySelector("p");
-  const current = paragraph.textContent;
+
+  ensureJournalReview(entry);
+  const current = entry.reviewRaw || "";
   if (options.final && current) {
     if (current === delta || current.endsWith(delta)) return;
     if (delta.startsWith(current)) {
-      paragraph.textContent = delta;
+      entry.reviewRaw = delta;
+      entry.reviewText.textContent = normalizeReviewText(delta);
+      scrollJournalToBottom();
       return;
     }
   }
-  paragraph.textContent += delta;
-  node.scrollIntoView({ block: "nearest" });
+  entry.reviewRaw = current + delta;
+  entry.reviewText.textContent = normalizeReviewText(entry.reviewRaw);
+  scrollJournalToBottom();
 }
 
-function validateAssistantWords(transcript) {
+function validateAssistantWords(transcript, entryId = "") {
   const unknown = getUnknownGreekWords(transcript);
   if (!unknown.length) return;
-  addFeedback(
-    "Активный словарь",
-    `В ответе встретилось новое слово: ${unknown.join(", ")}`,
-    "warning"
-  );
+  if (entryId) {
+    setJournalNote(
+      entryId,
+      `В реплике собеседника есть слова вне активного словаря: ${unknown.join(", ")}`,
+      "warning"
+    );
+    return;
+  }
+  addFeedback("Активный словарь", `В ответе есть новые слова: ${unknown.join(", ")}`, "warning");
 }
 
 function addFeedback(title, text, tone = "normal", id = "") {
+  return createJournalEntry({
+    id: id || createJournalId("notice"),
+    role: "system",
+    title,
+    text,
+    tone,
+    translatable: false
+  });
+}
+
+function addSpeechEntry(role, text) {
+  return createJournalEntry({
+    id: createJournalId(role),
+    role,
+    text,
+    translatable: true
+  });
+}
+
+function createJournalEntry({ id, role, title = "", text = "", tone = "normal", translatable = false }) {
+  const entryId = id || createJournalId(role);
   const item = document.createElement("article");
-  item.className = `feedback-item ${tone === "normal" ? "" : tone}`.trim();
-  if (id) item.dataset.responseId = id;
-  const heading = document.createElement("strong");
-  heading.textContent = title;
-  const paragraph = document.createElement("p");
-  paragraph.textContent = text;
-  item.append(heading, paragraph);
-  els.feedbackList.prepend(item);
-  return item;
+  item.className = [
+    "journal-entry",
+    `journal-entry--${role}`,
+    tone !== "normal" ? `journal-entry--${tone}` : ""
+  ]
+    .filter(Boolean)
+    .join(" ");
+  item.dataset.entryId = entryId;
+
+  const head = document.createElement("div");
+  head.className = "journal-entry-head";
+
+  const meta = document.createElement("div");
+  meta.className = "journal-entry-meta";
+  const speaker = document.createElement("strong");
+  speaker.className = "journal-speaker";
+  speaker.textContent = title || getJournalSpeaker(role);
+  const time = document.createElement("span");
+  time.className = "journal-time";
+  time.textContent = formatJournalTime(new Date());
+  meta.append(speaker, time);
+
+  head.append(meta);
+
+  const entry = {
+    id: entryId,
+    role,
+    item,
+    text: "",
+    textNode: document.createElement("p"),
+    translationNode: document.createElement("p"),
+    translateButton: null,
+    translationSource: "",
+    translationText: "",
+    reviewRaw: "",
+    reviewNode: null,
+    reviewText: null,
+    noteNode: null
+  };
+
+  entry.textNode.className = role === "system" ? "journal-text" : "journal-text greek-text";
+  entry.translationNode.className = "journal-translation";
+  entry.translationNode.hidden = true;
+
+  if (translatable) {
+    const actions = document.createElement("div");
+    actions.className = "journal-actions";
+    entry.translateButton = document.createElement("button");
+    entry.translateButton.type = "button";
+    entry.translateButton.className = "mini-button";
+    entry.translateButton.textContent = COPY.buttons.showTranslation;
+    entry.translateButton.disabled = true;
+    entry.translateButton.addEventListener("click", () => toggleJournalTranslation(entryId));
+    actions.append(entry.translateButton);
+    head.append(actions);
+  }
+
+  item.append(head, entry.textNode, entry.translationNode);
+  state.journalEntries.set(entryId, entry);
+  updateJournalEntryText(entryId, text);
+  els.feedbackList.append(item);
+  scrollJournalToBottom();
+  return entry;
+}
+
+function updateJournalEntryText(entryId, text) {
+  const entry = state.journalEntries.get(entryId);
+  if (!entry) return;
+  const value = cleanTranscriptText(text);
+  entry.text = value;
+  entry.textNode.hidden = entry.role === "system" && !value;
+  entry.textNode.textContent = value || (entry.role === "system" ? "" : EMPTY_TRANSCRIPT);
+
+  if (entry.translationSource !== value) {
+    entry.translationSource = value;
+    entry.translationText = "";
+    entry.translationNode.textContent = "";
+    entry.translationNode.hidden = true;
+    if (entry.translateButton) {
+      entry.translateButton.textContent = COPY.buttons.showTranslation;
+    }
+  }
+
+  if (entry.translateButton) {
+    entry.translateButton.disabled = !hasTranslatableText(value);
+  }
+}
+
+async function toggleJournalTranslation(entryId) {
+  const entry = state.journalEntries.get(entryId);
+  if (!entry || !entry.translateButton) return;
+  const source = entry.text.trim();
+  if (!hasTranslatableText(source)) return;
+
+  if (!entry.translationNode.hidden) {
+    entry.translationNode.hidden = true;
+    entry.translateButton.textContent = COPY.buttons.showTranslation;
+    return;
+  }
+
+  if (entry.translationSource === source && entry.translationText) {
+    showJournalTranslation(entry);
+    return;
+  }
+
+  entry.translateButton.disabled = true;
+  entry.translateButton.textContent = "Перевожу";
+  try {
+    const result = await postJson("/api/translate", { text: source });
+    entry.translationSource = source;
+    entry.translationText = result.translation || "";
+    showJournalTranslation(entry);
+  } catch (error) {
+    addFeedback("Перевод", error.message, "error");
+    entry.translateButton.textContent = COPY.buttons.showTranslation;
+  } finally {
+    entry.translateButton.disabled = !hasTranslatableText(source);
+  }
+}
+
+function showJournalTranslation(entry) {
+  entry.translationNode.textContent = entry.translationText || "";
+  entry.translationNode.hidden = false;
+  entry.translateButton.textContent = COPY.buttons.hideTranslation;
+}
+
+function ensureJournalReview(entry) {
+  if (entry.reviewNode) return;
+  const review = document.createElement("div");
+  review.className = "journal-review";
+  const title = document.createElement("strong");
+  title.textContent = "Разбор преподавателя";
+  const text = document.createElement("p");
+  review.append(title, text);
+  entry.reviewNode = review;
+  entry.reviewText = text;
+  entry.item.append(review);
+}
+
+function setJournalNote(entryId, text, tone = "normal") {
+  const entry = state.journalEntries.get(entryId);
+  if (!entry) {
+    addFeedback("Заметка", text, tone);
+    return;
+  }
+  if (!entry.noteNode) {
+    entry.noteNode = document.createElement("p");
+    entry.item.append(entry.noteNode);
+  }
+  entry.noteNode.className = `journal-note ${tone === "warning" ? "journal-note--warning" : ""}`.trim();
+  entry.noteNode.textContent = text;
+}
+
+function getJournalSpeaker(role) {
+  if (role === "assistant") return "Собеседник";
+  if (role === "learner") return "Вы";
+  return "Событие";
+}
+
+function formatJournalTime(date) {
+  return date.toLocaleTimeString("ru-RU", {
+    hour: "2-digit",
+    minute: "2-digit"
+  });
+}
+
+function cleanTranscriptText(text) {
+  return String(text || "").replace(/\s+/g, " ").trim();
+}
+
+function hasTranslatableText(text) {
+  return Boolean(text && text !== EMPTY_TRANSCRIPT && /[\u0370-\u03ff\u1f00-\u1fff]/iu.test(text));
+}
+
+function normalizeReviewText(text) {
+  return String(text || "")
+    .replace(/\s*\|\s*/g, "\n")
+    .replace(/\bИсправление\s*:/giu, "Что исправить:")
+    .replace(/\bЛучше\s*:/giu, "Как лучше сказать:")
+    .replace(/\bПричина\s*:/giu, "Почему так:")
+    .replace(/\bОК\b/giu, "Хорошо")
+    .replace(/\.{3,}/g, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function createJournalId(prefix) {
+  if (globalThis.crypto?.randomUUID) return `${prefix}-${globalThis.crypto.randomUUID()}`;
+  return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function scrollJournalToBottom() {
+  requestAnimationFrame(() => {
+    els.feedbackList.scrollTop = els.feedbackList.scrollHeight;
+  });
 }
 
 async function addWordsFromImport() {
