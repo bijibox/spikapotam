@@ -57,8 +57,8 @@
           </div>
           <div class="voice-copy">
             <span class="field-label">Голосовая тренировка</span>
-            <strong id="voiceState">Ожидает запуска</strong>
-            <p id="voiceDetail">Проверка подключения</p>
+            <strong id="voiceState" aria-live="polite">Ожидает запуска</strong>
+            <p id="voiceDetail" aria-live="polite">Проверка подключения</p>
           </div>
           <div class="voice-actions">
             <button id="startButton" class="primary-button" type="button">Начать</button>
@@ -72,12 +72,12 @@
               <span class="field-label">Собеседник</span>
               <button id="translateAssistantButton" class="mini-button" type="button" disabled>Перевод</button>
             </div>
-            <p id="assistantTranscript" class="live-text greek-text">Ожидает реплику</p>
+            <p id="assistantTranscript" class="live-text greek-text" lang="el">Ожидает реплику</p>
             <p id="assistantTranslation" class="translation-text" hidden></p>
           </div>
           <div class="transcript-card">
             <span class="field-label">Вы</span>
-            <p id="userTranscript" class="live-text">Ожидает реплику</p>
+            <p id="userTranscript" class="live-text" lang="el">Ожидает реплику</p>
           </div>
         </div>
       </section>
@@ -102,10 +102,12 @@
         </div>
 
         <div class="word-form">
+          <label class="sr-only" for="wordImportInput">Греческие слова или фразы для добавления</label>
           <textarea id="wordImportInput" class="word-import-textarea" placeholder="Вставьте греческие слова или фразы" autocomplete="off"></textarea>
           <button id="addWordButton" class="primary-button" type="button">Добавить слова</button>
         </div>
 
+        <label class="sr-only" for="wordSearchInput">Поиск по словарю</label>
         <input id="wordSearchInput" class="search-input" type="search" placeholder="Поиск по словарю" autocomplete="off">
         <div id="wordsList" class="words-list"></div>
       </aside>

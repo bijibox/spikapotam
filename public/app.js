@@ -50,6 +50,8 @@ const COPY = {
 
 const EMPTY_TRANSCRIPT = "Ожидает реплику";
 const REALTIME_RESPONSE_TIMEOUT_MS = 90_000;
+const JOURNAL_ENTRY_LIMIT = 100;
+const CACHE_ENTRY_LIMIT = 200;
 const UNCLEAR_REPLY_GREEK = "Δεν καταλαβαίνω.";
 const FIXED_ASSISTANT_WORDS = ["δεν", "καταλαβαίνω"];
 
@@ -68,20 +70,22 @@ const state = {
   removingWordKeys: new Set(),
   modelRequestCount: 0,
   realtimeSessionSerial: 0,
+  stoppingRealtime: false,
   realtimeResponseInFlight: false,
   activeRealtimeResponseId: "",
+  activeRealtimeRequest: null,
   realtimeResponseQueue: [],
+  realtimeRequestsById: new Map(),
   realtimeResponseTimer: null,
   responseMeta: new Map(),
-  pendingResponseMetadata: [],
   journalEntries: new Map(),
   audioEntries: new Map(),
   audioTranscriptBuffers: new Map(),
   reviewEntries: new Map(),
-  pendingReviewEntryIds: [],
   planStepIndex: 0,
   planStepStatuses: [],
   planProgressSerial: 0,
+  activeTurnId: 0,
   lastPlanProgress: null,
   assistantTranslationSource: "",
   assistantTranslationText: "",
@@ -109,12 +113,11 @@ function bindEvents() {
     if (isModelBusy()) return;
     els.feedbackList.replaceChildren();
     state.responseMeta.clear();
-    state.pendingResponseMetadata = [];
+    state.realtimeRequestsById.clear();
     state.journalEntries.clear();
     state.audioEntries.clear();
     state.audioTranscriptBuffers.clear();
     state.reviewEntries.clear();
-    state.pendingReviewEntryIds = [];
     state.translationCache.clear();
     state.assistantHelpCache.clear();
   });
@@ -231,8 +234,7 @@ async function createScenario(options = {}) {
   syncControls();
   if (stopActiveSession) stopRealtime();
   try {
-    const payload = { knownWords: state.words };
-    const result = await withModelRequest(() => postJson("/api/scenario", payload));
+    const result = await withModelRequest(() => postJson("/api/scenario", {}));
     state.scenario = result;
     resetPlanProgress(result.scenario);
     renderScenario(result.scenario);
@@ -276,6 +278,7 @@ function renderScenario(scenario) {
     ...scenario.targetWords.map((word) => {
       const chip = document.createElement("span");
       chip.textContent = word;
+      chip.lang = "el";
       return chip;
     })
   );
@@ -447,26 +450,42 @@ async function startRealtime() {
 }
 
 function stopRealtime() {
+  if (state.stoppingRealtime) return;
+  if (!hasRealtimeSession() && !state.startingRealtime) {
+    syncControls();
+    return;
+  }
+
+  state.stoppingRealtime = true;
   state.realtimeSessionSerial += 1;
   state.startingRealtime = false;
   resetRealtimeResponseState();
-  if (state.dc) state.dc.close();
-  if (state.pc) state.pc.close();
-  if (state.localStream) {
-    state.localStream.getTracks().forEach((track) => track.stop());
-  }
+  const dc = state.dc;
+  const pc = state.pc;
+  const stream = state.localStream;
   state.dc = null;
   state.pc = null;
   state.localStream = null;
-  state.pendingReviewEntryIds = [];
   state.finalReplyRequested = false;
   els.voiceState.textContent = COPY.status.inactive;
   els.voiceOrbit.classList.remove("is-live");
-  syncControls();
+
+  try {
+    try {
+      dc?.close();
+    } catch {}
+    try {
+      pc?.close();
+    } catch {}
+    stream?.getTracks().forEach((track) => track.stop());
+  } finally {
+    state.stoppingRealtime = false;
+    syncControls();
+  }
 }
 
 function updateConnectionState(connectionState) {
-  if (connectionState === "failed" || connectionState === "closed") {
+  if ((connectionState === "failed" || connectionState === "closed") && hasRealtimeSession()) {
     stopRealtime();
   }
 }
@@ -505,19 +524,11 @@ function handleRealtimeMessage(message) {
   }
 
   if (event.type === "response.created" && event.response?.id) {
-    markRealtimeResponseCreated(event.response.id);
-    const queuedMetadata = state.pendingResponseMetadata.shift() || {};
-    const metadata = { ...queuedMetadata, ...(event.response.metadata || {}) };
-    if (
-      !metadata.journalEntryId &&
-      metadata.kind !== "greek_reply" &&
-      metadata.kind !== "final_reply" &&
-      responseLooksLikeTextReview(event.response)
-    ) {
-      metadata.journalEntryId = state.pendingReviewEntryIds.shift();
-    } else if (metadata.journalEntryId) {
-      removePendingReviewEntry(metadata.journalEntryId);
+    const metadata = getCreatedResponseMetadata(event.response);
+    if (metadata.clientRequestId && !state.realtimeRequestsById.has(metadata.clientRequestId)) {
+      return;
     }
+    markRealtimeResponseCreated(event.response.id, metadata.clientRequestId);
     state.responseMeta.set(event.response.id, metadata);
   }
 
@@ -534,6 +545,7 @@ function handleRealtimeMessage(message) {
   }
 
   if (event.type === "response.output_text.delta" || event.type === "response.text.delta") {
+    if (isStaleRealtimeEventResponseId(event.response_id || event.response?.id || "")) return;
     appendLearnerReview(event.response_id || event.item_id || "text", event.delta || "");
   }
 
@@ -541,6 +553,7 @@ function handleRealtimeMessage(message) {
     event.type === "response.output_audio_transcript.delta" ||
     event.type === "response.audio_transcript.delta"
   ) {
+    if (isStaleRealtimeEventResponseId(event.response_id || event.response?.id || "")) return;
     appendAssistantTranscriptDelta(event);
   }
 
@@ -548,6 +561,7 @@ function handleRealtimeMessage(message) {
     event.type === "response.output_audio_transcript.done" ||
     event.type === "response.audio_transcript.done"
   ) {
+    if (isStaleRealtimeEventResponseId(event.response_id || event.response?.id || "")) return;
     finishAssistantTranscript(event);
     if (!state.scenarioFinished && !state.finalReplyRequested) {
       els.voiceState.textContent = COPY.status.live;
@@ -557,6 +571,10 @@ function handleRealtimeMessage(message) {
   if (event.type === "response.done") {
     const responseId = event.response?.id || "";
     const metadata = getResponseMetadata(event.response);
+    if (isStaleRealtimeResponse(responseId, metadata)) {
+      if (responseId) state.responseMeta.delete(responseId);
+      return;
+    }
     captureResponseDone(event);
     finishRealtimeResponse(responseId);
     if (metadata.kind === "final_reply") {
@@ -572,6 +590,7 @@ function handleRealtimeMessage(message) {
 }
 
 async function handleUserTranscript(transcript) {
+  const turnId = ++state.activeTurnId;
   const value = cleanTranscriptText(transcript);
   els.userTranscript.textContent = value;
   if (!value) {
@@ -618,23 +637,25 @@ async function handleUserTranscript(transcript) {
     requestUnclearGreekReply();
     return;
   }
-  const progress = await updatePlanProgressFromLearner(transcript, entry.id);
+  const progress = await updatePlanProgressFromLearner(transcript, entry.id, turnId);
+  if (turnId !== state.activeTurnId) return;
   if (isScenarioCompleteProgress(progress)) {
     requestFinalReply();
     return;
   }
-  if (progress?.answerType === "unclear") {
+  if (!progress || progress.answerType === "unclear") {
     requestUnclearGreekReply();
     return;
   }
   requestGreekReply();
 }
 
-async function updatePlanProgressFromLearner(transcript, journalEntryId) {
+async function updatePlanProgressFromLearner(transcript, journalEntryId, turnId = state.activeTurnId) {
   const scenario = state.scenario?.scenario;
   const scenarioId = state.scenario?.id;
   const plan = Array.isArray(scenario?.conversationPlan) ? scenario.conversationPlan : [];
   if (!scenarioId || !plan.length) return;
+  if (turnId !== state.activeTurnId) return;
 
   const serial = ++state.planProgressSerial;
   const currentStepIndex = Math.min(state.planStepIndex, plan.length - 1);
@@ -647,11 +668,11 @@ async function updatePlanProgressFromLearner(transcript, journalEntryId) {
         recentDialogue: buildRecentDialogueContext()
       })
     );
-    if (serial !== state.planProgressSerial) return;
+    if (serial !== state.planProgressSerial || turnId !== state.activeTurnId) return;
     applyPlanProgress(progress);
     return progress;
   } catch (error) {
-    if (serial === state.planProgressSerial && journalEntryId) {
+    if (serial === state.planProgressSerial && turnId === state.activeTurnId && journalEntryId) {
       setJournalNote(journalEntryId, `План не обновлён: ${error.message}`, "warning");
     }
   }
@@ -691,41 +712,36 @@ function isScenarioCompleteProgress(progress) {
 function requestCorrection(transcript, queuedWords, journalEntryId, recognition = null) {
   const allowedWords = state.words.map((word) => word.greek).join(", ");
   const recognitionContext = formatRecognitionContext(recognition);
-  sendRealtimeEvent(
-    {
-      type: "response.create",
-      response: {
-        conversation: "none",
-        metadata: { kind: "learner_review", journalEntryId },
-        output_modalities: ["text"],
-        instructions: [
-          "Ты строгий преподаватель греческого.",
-          "Ответь только по-русски и только текстом.",
-          `Фраза пользователя: ${transcript || "(нет распознанного текста)"}`,
-          `Новые слова ждут добавления в словарь: ${queuedWords.length ? queuedWords.join(", ") : "нет"}`,
-          recognitionContext,
-          `Текущий словарь пользователя: ${allowedWords}`,
-          "Не считай новое слово ошибкой только потому, что оно новое.",
-          "Не предлагай добавлять в словарь формы, которые выглядят как ошибки распознавания или несуществующие слова.",
-          recognition?.poorlyRecognized
-            ? "В интерфейсе уже добавлено: Что получилось / Фраза плохо распознана. Не противоречь этому и продолжи разбор с конкретным исправлением."
-            : "",
-          "Проверь грамматику, форму, порядок слов и естественность.",
-          "Сделай разбор в коротких строках с полными формулировками без сокращений, символа | и многоточий.",
-          "Не добавляй вводные фразы вроде «Сейчас разберу» или «Давай проверим».",
-          "Начинай сразу с первого полезного заголовка.",
-          "Используй такие заголовки, когда они уместны: Что получилось, Что исправить, Как лучше сказать, Почему так.",
-          "Если ошибок нет, прямо скажи, что фраза звучит естественно.",
-          "Греческий вариант в строке Как лучше сказать должен использовать текущий словарь."
-        ]
-          .filter(Boolean)
-          .join("\n")
-      }
-    },
-    {
-      onSend: () => state.pendingReviewEntryIds.push(journalEntryId)
+  sendRealtimeEvent({
+    type: "response.create",
+    response: {
+      conversation: "none",
+      metadata: { kind: "learner_review", journalEntryId },
+      output_modalities: ["text"],
+      instructions: [
+        "Ты строгий преподаватель греческого.",
+        "Ответь только по-русски и только текстом.",
+        `Фраза пользователя: ${transcript || "(нет распознанного текста)"}`,
+        `Новые слова ждут добавления в словарь: ${queuedWords.length ? queuedWords.join(", ") : "нет"}`,
+        recognitionContext,
+        `Текущий словарь пользователя: ${allowedWords}`,
+        "Не считай новое слово ошибкой только потому, что оно новое.",
+        "Не предлагай добавлять в словарь формы, которые выглядят как ошибки распознавания или несуществующие слова.",
+        recognition?.poorlyRecognized
+          ? "В интерфейсе уже добавлено: Что получилось / Фраза плохо распознана. Не противоречь этому и продолжи разбор с конкретным исправлением."
+          : "",
+        "Проверь грамматику, форму, порядок слов и естественность.",
+        "Сделай разбор в коротких строках с полными формулировками без сокращений, символа | и многоточий.",
+        "Не добавляй вводные фразы вроде «Сейчас разберу» или «Давай проверим».",
+        "Начинай сразу с первого полезного заголовка.",
+        "Используй такие заголовки, когда они уместны: Что получилось, Что исправить, Как лучше сказать, Почему так.",
+        "Если ошибок нет, прямо скажи, что фраза звучит естественно.",
+        "Греческий вариант в строке Как лучше сказать должен использовать текущий словарь."
+      ]
+        .filter(Boolean)
+        .join("\n")
     }
-  );
+  });
 }
 
 function requestUnclearGreekReply() {
@@ -955,10 +971,7 @@ function formatLastPlanProgress() {
 function sendRealtimeEvent(event, options = {}) {
   if (!state.dc || state.dc.readyState !== "open") return false;
   if (event.type === "response.create") {
-    state.realtimeResponseQueue.push({
-      event,
-      onSend: options.onSend || null
-    });
+    state.realtimeResponseQueue.push(createRealtimeRequest(event, options.onSend));
     flushRealtimeResponseQueue();
     syncControls();
     return true;
@@ -966,6 +979,23 @@ function sendRealtimeEvent(event, options = {}) {
 
   state.dc.send(JSON.stringify(event));
   return true;
+}
+
+function createRealtimeRequest(event, onSend = null) {
+  const requestId = createJournalId("rt");
+  const response = { ...(event.response || {}) };
+  const metadata = {
+    ...(response.metadata || {}),
+    clientRequestId: requestId
+  };
+
+  response.metadata = metadata;
+  return {
+    id: requestId,
+    event: { ...event, response },
+    metadata,
+    onSend: onSend || null
+  };
 }
 
 function flushRealtimeResponseQueue() {
@@ -976,6 +1006,7 @@ function flushRealtimeResponseQueue() {
 
   if (!state.dc || state.dc.readyState !== "open") {
     state.realtimeResponseQueue = [];
+    state.realtimeRequestsById.clear();
     syncControls();
     return;
   }
@@ -983,24 +1014,55 @@ function flushRealtimeResponseQueue() {
   const next = state.realtimeResponseQueue.shift();
   state.realtimeResponseInFlight = true;
   state.activeRealtimeResponseId = "";
+  state.activeRealtimeRequest = next;
+  state.realtimeRequestsById.set(next.id, next);
   armRealtimeResponseTimer();
 
   try {
     state.dc.send(JSON.stringify(next.event));
-    state.pendingResponseMetadata.push({ ...(next.event.response?.metadata || {}) });
     if (next.onSend) next.onSend();
   } catch (error) {
     clearRealtimeResponseTimer();
     state.realtimeResponseInFlight = false;
+    clearActiveRealtimeRequest(next.id);
     addFeedback("Голосовая тренировка", error.message, "error");
   } finally {
     syncControls();
   }
 }
 
-function markRealtimeResponseCreated(responseId) {
+function getCreatedResponseMetadata(response) {
+  const eventMetadata = { ...(response?.metadata || {}) };
+  const requestId = String(eventMetadata.clientRequestId || "").trim();
+  const request = requestId ? state.realtimeRequestsById.get(requestId) : state.activeRealtimeRequest;
+  const metadata = {
+    ...(request?.metadata || {}),
+    ...eventMetadata
+  };
+
+  if (!metadata.clientRequestId && request?.id) {
+    metadata.clientRequestId = request.id;
+  }
+  if (
+    !metadata.journalEntryId &&
+    metadata.kind !== "greek_reply" &&
+    metadata.kind !== "final_reply" &&
+    responseLooksLikeTextReview(response) &&
+    request?.metadata?.journalEntryId
+  ) {
+    metadata.journalEntryId = request.metadata.journalEntryId;
+  }
+
+  return metadata;
+}
+
+function markRealtimeResponseCreated(responseId, requestId = "") {
   state.realtimeResponseInFlight = true;
   state.activeRealtimeResponseId = responseId || state.activeRealtimeResponseId;
+  if (requestId) {
+    const request = state.realtimeRequestsById.get(requestId);
+    if (request) state.activeRealtimeRequest = request;
+  }
   armRealtimeResponseTimer();
   syncControls();
 }
@@ -1010,11 +1072,22 @@ function finishRealtimeResponse(responseId = "") {
     return;
   }
 
+  const requestId =
+    state.activeRealtimeRequest?.id ||
+    (responseId ? state.responseMeta.get(responseId)?.clientRequestId : "");
+  const finishedResponseId = responseId || state.activeRealtimeResponseId;
   clearRealtimeResponseTimer();
   state.realtimeResponseInFlight = false;
+  if (finishedResponseId) state.responseMeta.delete(finishedResponseId);
+  clearActiveRealtimeRequest(requestId);
   state.activeRealtimeResponseId = "";
   syncControls();
   queueMicrotask(flushRealtimeResponseQueue);
+}
+
+function clearActiveRealtimeRequest(requestId = "") {
+  if (requestId) state.realtimeRequestsById.delete(requestId);
+  state.activeRealtimeRequest = null;
 }
 
 function handleRealtimeError(event) {
@@ -1048,8 +1121,9 @@ function resetRealtimeResponseState() {
   clearRealtimeResponseTimer();
   state.realtimeResponseInFlight = false;
   state.activeRealtimeResponseId = "";
+  state.activeRealtimeRequest = null;
   state.realtimeResponseQueue = [];
-  state.pendingResponseMetadata = [];
+  state.realtimeRequestsById.clear();
   state.responseMeta.clear();
   syncControls();
 }
@@ -1246,6 +1320,27 @@ function getResponseMetadata(response) {
   };
 }
 
+function isStaleRealtimeResponse(responseId, metadata = {}) {
+  if (responseId && state.activeRealtimeResponseId && responseId !== state.activeRealtimeResponseId) {
+    return true;
+  }
+  const requestId = String(metadata.clientRequestId || "").trim();
+  if (requestId && !state.realtimeRequestsById.has(requestId)) {
+    return true;
+  }
+  return Boolean(
+    requestId &&
+      state.activeRealtimeRequest?.id &&
+      requestId !== state.activeRealtimeRequest.id
+  );
+}
+
+function isStaleRealtimeEventResponseId(responseId) {
+  return Boolean(
+    responseId && state.activeRealtimeResponseId && responseId !== state.activeRealtimeResponseId
+  );
+}
+
 function buildRecentDialogueContext(limit = 8) {
   const lines = [];
   for (const entry of state.journalEntries.values()) {
@@ -1264,11 +1359,6 @@ function buildRecentDialogueContext(limit = 8) {
   }
 
   return lines.slice(-limit).join("\n");
-}
-
-function removePendingReviewEntry(entryId) {
-  const index = state.pendingReviewEntryIds.indexOf(entryId);
-  if (index >= 0) state.pendingReviewEntryIds.splice(index, 1);
 }
 
 function ensureAssistantJournalEntry(keys) {
@@ -1445,6 +1535,7 @@ function createJournalEntry({ id, role, title = "", text = "", tone = "normal", 
   };
 
   entry.textNode.className = role === "system" ? "journal-text" : "journal-text greek-text";
+  if (role !== "system") entry.textNode.lang = "el";
   entry.translationNode.className = "journal-translation";
   entry.translationNode.hidden = true;
 
@@ -1474,8 +1565,29 @@ function createJournalEntry({ id, role, title = "", text = "", tone = "normal", 
   state.journalEntries.set(entryId, entry);
   updateJournalEntryText(entryId, text);
   els.feedbackList.append(item);
+  pruneJournalEntries();
   scrollJournalToBottom();
   return entry;
+}
+
+function pruneJournalEntries(limit = JOURNAL_ENTRY_LIMIT) {
+  while (state.journalEntries.size > limit) {
+    const oldestEntryId = state.journalEntries.keys().next().value;
+    removeJournalEntry(oldestEntryId);
+  }
+}
+
+function removeJournalEntry(entryId) {
+  const entry = state.journalEntries.get(entryId);
+  if (!entry) return;
+  state.journalEntries.delete(entryId);
+  entry.item.remove();
+  for (const [key, value] of state.audioEntries.entries()) {
+    if (value === entryId) state.audioEntries.delete(key);
+  }
+  for (const [key, value] of state.reviewEntries.entries()) {
+    if (value === entryId) state.reviewEntries.delete(key);
+  }
 }
 
 function updateJournalEntryText(entryId, text) {
@@ -1668,7 +1780,7 @@ function loadJournalHelp(entry, source) {
   }
 
   const cacheKey = buildAssistantHelpCacheKey(value, entry.planStepIndex);
-  const cached = state.assistantHelpCache.get(cacheKey);
+  const cached = getLimitedMapEntry(state.assistantHelpCache, cacheKey);
   if (cached && Object.prototype.hasOwnProperty.call(cached, "data")) {
     entry.helpSource = value;
     entry.helpData = cached.data;
@@ -1704,7 +1816,7 @@ function loadJournalHelp(entry, source) {
   )
     .then((help) => {
       const data = normalizeAssistantHelp(help);
-      state.assistantHelpCache.set(cacheKey, { data });
+      setLimitedMapEntry(state.assistantHelpCache, cacheKey, { data });
       if (entry.helpSource === value) {
         entry.helpData = data;
       }
@@ -1725,7 +1837,7 @@ function loadJournalHelp(entry, source) {
     });
 
   entry.helpPending = pending;
-  state.assistantHelpCache.set(cacheKey, { promise: pending });
+  setLimitedMapEntry(state.assistantHelpCache, cacheKey, { promise: pending });
   syncControls();
   return pending;
 }
@@ -2247,6 +2359,7 @@ function renderWords() {
     const copy = document.createElement("div");
     const greek = document.createElement("strong");
     greek.textContent = word.greek;
+    greek.lang = "el";
     const russian = document.createElement("span");
     russian.textContent = [word.russian, word.tag].filter(Boolean).join(" · ");
     const meta = document.createElement("span");
@@ -2315,19 +2428,70 @@ async function loadDictionary() {
 }
 
 function getUnknownGreekWords(text, options = {}) {
-  const allowed = new Set(state.words.map((word) => normalizeGreekWord(word.greek)));
-  if (options.allowFixedAssistantWords) {
-    for (const word of FIXED_ASSISTANT_WORDS) {
-      allowed.add(normalizeGreekWord(word));
+  const vocabulary = buildKnownGreekVocabulary(
+    state.words,
+    options.allowFixedAssistantWords ? FIXED_ASSISTANT_WORDS : []
+  );
+  const tokens = getGreekTokens(text);
+  const normalizedTokens = tokens.map((token) => normalizeGreekWord(token));
+  const phraseCoveredTokenIndexes = findCoveredPhraseTokenIndexes(
+    normalizedTokens,
+    vocabulary.phraseTokens
+  );
+  const unknown = new Set();
+  for (const [index, token] of tokens.entries()) {
+    const normalized = normalizeGreekWord(token);
+    if (
+      normalized &&
+      !vocabulary.singleTokens.has(normalized) &&
+      !phraseCoveredTokenIndexes.has(index)
+    ) {
+      unknown.add(token);
     }
   }
-  const tokens = getGreekTokens(text);
-  const unknown = new Set();
-  for (const token of tokens) {
-    const normalized = normalizeGreekWord(token);
-    if (normalized && !allowed.has(normalized)) unknown.add(token);
-  }
   return [...unknown];
+}
+
+function buildKnownGreekVocabulary(words, extraWords = []) {
+  const singleTokens = new Set();
+  const phraseTokens = [];
+  const entries = [
+    ...words.map((word) => word?.greek || ""),
+    ...extraWords
+  ];
+
+  for (const entry of entries) {
+    const tokens = getGreekTokens(entry).map((token) => normalizeGreekWord(token)).filter(Boolean);
+    if (tokens.length === 1) {
+      singleTokens.add(tokens[0]);
+    } else if (tokens.length > 1) {
+      phraseTokens.push(tokens);
+    }
+  }
+
+  return { singleTokens, phraseTokens };
+}
+
+function findCoveredPhraseTokenIndexes(tokens, phraseTokens) {
+  const covered = new Set();
+  for (const phrase of phraseTokens) {
+    if (!phrase.length || phrase.length > tokens.length) continue;
+    for (let index = 0; index <= tokens.length - phrase.length; index += 1) {
+      let matches = true;
+      for (let offset = 0; offset < phrase.length; offset += 1) {
+        if (tokens[index + offset] !== phrase[offset]) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) {
+        for (let offset = 0; offset < phrase.length; offset += 1) {
+          covered.add(index + offset);
+        }
+      }
+    }
+  }
+  return covered;
 }
 
 function normalizeGreekWord(word) {
@@ -2353,11 +2517,27 @@ async function postJson(url, payload) {
   return parseJsonResponse(response);
 }
 
+function getLimitedMapEntry(map, key) {
+  if (!map.has(key)) return undefined;
+  const value = map.get(key);
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+
+function setLimitedMapEntry(map, key, value, limit = CACHE_ENTRY_LIMIT) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) {
+    map.delete(map.keys().next().value);
+  }
+}
+
 function getTranslation(source) {
   const text = cleanTranscriptText(source);
   if (!hasTranslatableText(text)) return Promise.resolve("");
 
-  const cached = state.translationCache.get(text);
+  const cached = getLimitedMapEntry(state.translationCache, text);
   if (cached && Object.prototype.hasOwnProperty.call(cached, "text")) {
     return Promise.resolve(cached.text);
   }
@@ -2366,14 +2546,14 @@ function getTranslation(source) {
   const promise = postJson("/api/translate", { text })
     .then((result) => {
       const translation = result.translation || "";
-      state.translationCache.set(text, { text: translation });
+      setLimitedMapEntry(state.translationCache, text, { text: translation });
       return translation;
     })
     .catch((error) => {
       state.translationCache.delete(text);
       throw error;
     });
-  state.translationCache.set(text, { promise });
+  setLimitedMapEntry(state.translationCache, text, { promise });
   return promise;
 }
 

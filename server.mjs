@@ -17,7 +17,6 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY || "";
 const OPENAI_BASE_URL = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
 const SCENARIO_MODEL = process.env.SCENARIO_MODEL || "gpt-5.5";
 const SCENARIO_REASONING_EFFORT = process.env.SCENARIO_REASONING_EFFORT || "medium";
-const SCENARIO_TEMPERATURE = clampNumber(process.env.SCENARIO_TEMPERATURE, 1.35, 0, 2);
 const WORD_IMPORT_MODEL = process.env.WORD_IMPORT_MODEL || "gpt-5.4-mini";
 const WORD_IMPORT_REASONING_EFFORT = process.env.WORD_IMPORT_REASONING_EFFORT || "none";
 const WORD_IMPORT_MAX_OUTPUT_TOKENS =
@@ -42,12 +41,25 @@ const REALTIME_VOICE_BY_GENDER = {
 const SAFETY_IDENTIFIER =
   process.env.OPENAI_SAFETY_IDENTIFIER ||
   crypto.createHash("sha256").update("spikapotam-local-user").digest("hex");
+const OPENAI_FETCH_TIMEOUT_MS = parsePositiveInteger(process.env.OPENAI_FETCH_TIMEOUT_MS, 45_000);
+const REALTIME_FETCH_TIMEOUT_MS = parsePositiveInteger(
+  process.env.REALTIME_FETCH_TIMEOUT_MS,
+  30_000
+);
+const DICTIONARY_WORD_LIMIT = parsePositiveInteger(process.env.DICTIONARY_WORD_LIMIT, 240);
 
 const jsonLimitBytes = 256 * 1024;
 const sdpLimitBytes = 2 * 1024 * 1024;
 const scenarioTtlMs = 90 * 60 * 1000;
 const scenarioStore = new Map();
 let dictionaryMutationQueue = Promise.resolve();
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
 
 const scenarioTopicPool = Object.freeze([
   "Покупка в продуктовом магазине",
@@ -78,6 +90,10 @@ const mimeTypes = new Map([
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+
+    if (req.method !== "GET" && url.pathname.startsWith("/api/")) {
+      enforceSameOriginRequest(req);
+    }
 
     if (req.method === "GET" && url.pathname === "/api/status") {
       sendJson(res, 200, {
@@ -135,7 +151,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname.startsWith("/api/realtime/session/")) {
-      const scenarioId = decodeURIComponent(url.pathname.split("/").pop() || "");
+      const scenarioId = decodeUrlComponent(url.pathname.split("/").pop() || "");
       await handleRealtimeSession(req, res, scenarioId);
       return;
     }
@@ -147,11 +163,10 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 405, { error: "Метод запроса не поддерживается." });
   } catch (error) {
-    console.error(error);
-    sendJson(res, 500, {
-      error: "Внутренняя ошибка сервера.",
-      detail: error instanceof Error ? error.message : String(error)
-    });
+    if (!(error instanceof HttpError) || error.status >= 500) {
+      console.error(error);
+    }
+    sendError(res, error);
   }
 });
 
@@ -193,8 +208,20 @@ async function readDictionary() {
 
 async function writeDictionary(words) {
   const normalizedWords = normalizeKnownWords(words);
-  await fs.mkdir(path.dirname(dictionaryPath), { recursive: true });
-  await fs.writeFile(dictionaryPath, `${JSON.stringify(normalizedWords, null, 2)}\n`, "utf8");
+  const directory = path.dirname(dictionaryPath);
+  const tempPath = path.join(
+    directory,
+    `.dictionary.${process.pid}.${Date.now()}.${crypto.randomUUID()}.tmp`
+  );
+
+  await fs.mkdir(directory, { recursive: true });
+  try {
+    await fs.writeFile(tempPath, `${JSON.stringify(normalizedWords, null, 2)}\n`, "utf8");
+    await fs.rename(tempPath, dictionaryPath);
+  } catch (error) {
+    await fs.rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 async function mutateDictionary(mutator) {
@@ -517,25 +544,26 @@ async function handleRealtimeSession(req, res, scenarioId) {
   form.set("sdp", offerSdp);
   form.set("session", JSON.stringify(sessionConfig));
 
-  const response = await fetch(`${OPENAI_BASE_URL}/realtime/calls`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
-      "OpenAI-Safety-Identifier": SAFETY_IDENTIFIER
+  const response = await fetchWithTimeout(
+    `${OPENAI_BASE_URL}/realtime/calls`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${OPENAI_API_KEY}`,
+        "OpenAI-Safety-Identifier": SAFETY_IDENTIFIER
+      },
+      body: form
     },
-    body: form
-  });
+    REALTIME_FETCH_TIMEOUT_MS,
+    "Не удалось запустить голосовую тренировку."
+  );
 
   const responseText = await response.text();
   if (!response.ok) {
     console.error(
       `Voice session creation failed with ${response.status}: ${safeErrorText(responseText)}`
     );
-    sendJson(res, response.status, {
-      error: "Не удалось запустить голосовую тренировку.",
-      detail: safeErrorText(responseText)
-    });
-    return;
+    throw new HttpError(502, "Не удалось запустить голосовую тренировку.");
   }
 
   res.writeHead(200, {
@@ -659,16 +687,10 @@ async function generateScenario(knownWords) {
     "Keep the scenario practical for A1-A2 Greek."
   ].join("\n");
 
-  const response = await fetch(`${OPENAI_BASE_URL}/responses`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
+  const data = await fetchOpenAIJsonResponse(
+    {
       model: SCENARIO_MODEL,
       reasoning: { effort: SCENARIO_REASONING_EFFORT },
-      temperature: SCENARIO_TEMPERATURE,
       input: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt }
@@ -681,18 +703,13 @@ async function generateScenario(knownWords) {
           schema
         }
       }
-    })
-  });
-
-  const data = await response.json().catch(async () => ({
-    raw: await response.text()
-  }));
-  if (!response.ok) {
-    throw new Error(`Не удалось создать сценарий: ${safeErrorText(JSON.stringify(data))}`);
-  }
+    },
+    "Не удалось создать сценарий."
+  );
 
   const text = extractResponseText(data);
-  const scenario = JSON.parse(text);
+  const scenario = parseModelJson(text, "Не удалось создать сценарий.");
+  const vocabulary = buildKnownGreekVocabulary(knownWords);
   const allowed = new Set(knownWords.map((word) => normalizeGreekWord(word.greek)));
   scenario.characterGender = normalizeCharacterGender(scenario.characterGender);
   scenario.characterVoice = selectRealtimeVoice(scenario);
@@ -701,7 +718,7 @@ async function generateScenario(knownWords) {
   if (scenario.conversationPlan.length) {
     scenario.starterGreek = scenario.conversationPlan[0].assistantQuestionGreek;
   }
-  const unknownStarterWords = getUnknownGreekWords(scenario.starterGreek, allowed);
+  const unknownStarterWords = getUnknownGreekWords(scenario.starterGreek, vocabulary);
   if (unknownStarterWords.length) {
     scenario.starterGreek = buildSafeStarter(knownWords);
     if (scenario.conversationPlan[0]) {
@@ -798,13 +815,8 @@ async function evaluateScenarioProgress({ scenario, currentStepIndex, transcript
     `Latest learner utterance: ${transcript}`
   ].join("\n");
 
-  const response = await fetch(`${OPENAI_BASE_URL}/responses`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
+  const data = await fetchOpenAIJsonResponse(
+    {
       model: SCENARIO_MODEL,
       reasoning: { effort: "low" },
       input: [
@@ -819,17 +831,11 @@ async function evaluateScenarioProgress({ scenario, currentStepIndex, transcript
           schema
         }
       }
-    })
-  });
+    },
+    "Не удалось обновить план."
+  );
 
-  const data = await response.json().catch(async () => ({
-    raw: await response.text()
-  }));
-  if (!response.ok) {
-    throw new Error(`Не удалось обновить план: ${safeErrorText(JSON.stringify(data))}`);
-  }
-
-  return JSON.parse(extractResponseText(data));
+  return parseModelJson(extractResponseText(data), "Не удалось обновить план.");
 }
 
 async function importWordsWithSpikapotam(text, knownWords) {
@@ -905,23 +911,9 @@ async function importWordsWithSpikapotam(text, knownWords) {
     WORD_IMPORT_REASONING_EFFORT
   );
 
-  const response = await fetch(`${OPENAI_BASE_URL}/responses`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(payload)
-  });
+  const data = await fetchOpenAIJsonResponse(payload, "Не удалось добавить слова.");
 
-  const data = await response.json().catch(async () => ({
-    raw: await response.text()
-  }));
-  if (!response.ok) {
-    throw new Error(`Не удалось добавить слова: ${safeErrorText(JSON.stringify(data))}`);
-  }
-
-  const parsed = JSON.parse(extractResponseText(data));
+  const parsed = parseModelJson(extractResponseText(data), "Не удалось добавить слова.");
   const existing = new Set(knownWords.map((word) => normalizeGreekWord(word.greek)));
   const imported = [];
 
@@ -960,21 +952,7 @@ async function translateWithSpikapotam(text) {
     ]
   };
 
-  const response = await fetch(`${OPENAI_BASE_URL}/responses`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(body)
-  });
-
-  const data = await response.json().catch(async () => ({
-    raw: await response.text()
-  }));
-  if (!response.ok) {
-    throw new Error(`Не удалось перевести текст: ${safeErrorText(JSON.stringify(data))}`);
-  }
+  const data = await fetchOpenAIJsonResponse(body, "Не удалось перевести текст.");
 
   return extractResponseText(data).trim();
 }
@@ -1049,23 +1027,9 @@ async function buildAssistantHelp({
     ASSISTANT_HELP_REASONING_EFFORT
   );
 
-  const response = await fetch(`${OPENAI_BASE_URL}/responses`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(payload)
-  });
+  const data = await fetchOpenAIJsonResponse(payload, "Не удалось подготовить подсказку.");
 
-  const data = await response.json().catch(async () => ({
-    raw: await response.text()
-  }));
-  if (!response.ok) {
-    throw new Error(`Не удалось подготовить подсказку: ${safeErrorText(JSON.stringify(data))}`);
-  }
-
-  const parsed = JSON.parse(extractResponseText(data));
+  const parsed = parseModelJson(extractResponseText(data), "Не удалось подготовить подсказку.");
   return {
     explanationRu: String(parsed.explanationRu || "").trim(),
     replyRu: String(parsed.replyRu || "").trim(),
@@ -1136,11 +1100,11 @@ function buildRealtimeInstructions(scenario, knownWords) {
 }
 
 function normalizeConversationPlan(scenario, knownWords) {
-  const allowed = new Set(knownWords.map((word) => normalizeGreekWord(word.greek)));
+  const vocabulary = buildKnownGreekVocabulary(knownWords);
   const fallbackPlan = buildFallbackConversationPlan(scenario, knownWords);
   const rawPlan = Array.isArray(scenario.conversationPlan) ? scenario.conversationPlan : [];
   const normalizedPlan = rawPlan
-    .map((step, index) => normalizeConversationPlanStep(step, index, allowed, fallbackPlan))
+    .map((step, index) => normalizeConversationPlanStep(step, index, vocabulary, fallbackPlan))
     .filter(Boolean)
     .slice(0, 7);
 
@@ -1305,7 +1269,7 @@ function normalizeKnownWords(input) {
     });
   }
 
-  return words.slice(0, 240);
+  return words.slice(0, DICTIONARY_WORD_LIMIT);
 }
 
 function incrementSpokenWordCounts(words, transcript) {
@@ -1439,14 +1403,69 @@ function clampNumber(value, fallback, min, max) {
   return Math.min(max, Math.max(min, number));
 }
 
-function getUnknownGreekWords(text, allowed) {
+function getUnknownGreekWords(text, vocabularyInput) {
+  const vocabulary =
+    vocabularyInput?.singleTokens && vocabularyInput?.phraseTokens
+      ? vocabularyInput
+      : {
+          singleTokens: vocabularyInput instanceof Set ? vocabularyInput : new Set(),
+          phraseTokens: []
+        };
   const tokens = text.match(/[\u0370-\u03ff\u1f00-\u1fff]+/giu) || [];
+  const normalizedTokens = tokens.map((token) => normalizeGreekWord(token));
+  const phraseCoveredTokenIndexes = findCoveredPhraseTokenIndexes(
+    normalizedTokens,
+    vocabulary.phraseTokens
+  );
   const unknown = new Set();
-  for (const token of tokens) {
+  for (const [index, token] of tokens.entries()) {
     const normalized = normalizeGreekWord(token);
-    if (normalized && !allowed.has(normalized)) unknown.add(token);
+    if (
+      normalized &&
+      !vocabulary.singleTokens.has(normalized) &&
+      !phraseCoveredTokenIndexes.has(index)
+    ) {
+      unknown.add(token);
+    }
   }
   return [...unknown];
+}
+
+function buildKnownGreekVocabulary(words, extraWords = []) {
+  const singleTokens = new Set();
+  const phraseTokens = [];
+  for (const item of [...normalizeKnownWords(words), ...extraWords]) {
+    const greek = typeof item === "string" ? item : item?.greek;
+    const tokens = getNormalizedGreekTokens(greek);
+    if (tokens.length === 1) {
+      singleTokens.add(tokens[0]);
+    } else if (tokens.length > 1) {
+      phraseTokens.push(tokens);
+    }
+  }
+  return { singleTokens, phraseTokens };
+}
+
+function findCoveredPhraseTokenIndexes(tokens, phraseTokens) {
+  const covered = new Set();
+  for (const phrase of phraseTokens) {
+    if (!phrase.length || phrase.length > tokens.length) continue;
+    for (let index = 0; index <= tokens.length - phrase.length; index += 1) {
+      let matches = true;
+      for (let offset = 0; offset < phrase.length; offset += 1) {
+        if (tokens[index + offset] !== phrase[offset]) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) {
+        for (let offset = 0; offset < phrase.length; offset += 1) {
+          covered.add(index + offset);
+        }
+      }
+    }
+  }
+  return covered;
 }
 
 function normalizeGreekWord(word) {
@@ -1476,7 +1495,11 @@ function safeErrorText(text) {
 async function readJson(req, limitBytes) {
   const raw = await readRequestBody(req, limitBytes);
   if (!raw.length) return {};
-  return JSON.parse(raw.toString("utf8"));
+  try {
+    return JSON.parse(raw.toString("utf8"));
+  } catch {
+    throw new HttpError(400, "Некорректный JSON в теле запроса.");
+  }
 }
 
 async function readRequestBody(req, limitBytes) {
@@ -1486,12 +1509,102 @@ async function readRequestBody(req, limitBytes) {
   for await (const chunk of req) {
     total += chunk.length;
     if (total > limitBytes) {
-      throw new Error("Слишком большой запрос.");
+      throw new HttpError(413, "Слишком большой запрос.");
     }
     chunks.push(chunk);
   }
 
   return Buffer.concat(chunks);
+}
+
+async function fetchOpenAIJsonResponse(payload, publicMessage, timeoutMs = OPENAI_FETCH_TIMEOUT_MS) {
+  const response = await fetchWithTimeout(
+    `${OPENAI_BASE_URL}/responses`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${OPENAI_API_KEY}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(payload)
+    },
+    timeoutMs,
+    publicMessage
+  );
+
+  const responseText = await response.text();
+  const data = parseJsonOrRaw(responseText);
+  if (!response.ok) {
+    console.error(
+      `OpenAI responses request failed with ${response.status}: ${safeErrorText(responseText)}`
+    );
+    throw new HttpError(502, publicMessage);
+  }
+
+  return data;
+}
+
+async function fetchWithTimeout(url, options, timeoutMs, publicMessage) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      throw new HttpError(504, `${publicMessage} OpenAI не ответил вовремя.`);
+    }
+    console.error(`OpenAI request failed: ${error instanceof Error ? error.message : String(error)}`);
+    throw new HttpError(502, publicMessage);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseJsonOrRaw(text) {
+  try {
+    return JSON.parse(text || "{}");
+  } catch {
+    return { raw: text };
+  }
+}
+
+function parseModelJson(text, publicMessage) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    console.error(`OpenAI returned invalid JSON: ${safeErrorText(text)}`);
+    throw new HttpError(502, publicMessage);
+  }
+}
+
+function enforceSameOriginRequest(req) {
+  const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (fetchSite === "cross-site") {
+    throw new HttpError(403, "Запросы с другого сайта запрещены.");
+  }
+
+  const origin = req.headers.origin;
+  if (!origin) return;
+
+  let originUrl;
+  try {
+    originUrl = new URL(origin);
+  } catch {
+    throw new HttpError(403, "Некорректный Origin.");
+  }
+
+  const host = String(req.headers.host || "");
+  if (!host || originUrl.host !== host) {
+    throw new HttpError(403, "Запросы с другого источника запрещены.");
+  }
+}
+
+function decodeUrlComponent(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw new HttpError(400, "Некорректный URL.");
+  }
 }
 
 function sendJson(res, status, payload) {
@@ -1502,15 +1615,15 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-async function serveStatic(req, res, pathname) {
-  const normalizedPath = pathname === "/" ? "/index.html" : pathname;
-  const decodedPath = decodeURIComponent(normalizedPath);
-  const filePath = path.normalize(path.join(publicDir, decodedPath));
+function sendError(res, error) {
+  const status = error instanceof HttpError ? error.status : 500;
+  sendJson(res, status, {
+    error: status === 500 ? "Внутренняя ошибка сервера." : error.message
+  });
+}
 
-  if (!filePath.startsWith(publicDir)) {
-    sendJson(res, 403, { error: "Доступ запрещён." });
-    return;
-  }
+async function serveStatic(req, res, pathname) {
+  const filePath = resolvePublicPath(pathname);
 
   try {
     const file = await fs.readFile(filePath);
@@ -1523,9 +1636,27 @@ async function serveStatic(req, res, pathname) {
     else res.end();
   } catch (error) {
     if (error?.code === "ENOENT" || error?.code === "EISDIR") {
-      sendJson(res, 404, { error: "Ресурс не найден." });
-      return;
+      throw new HttpError(404, "Ресурс не найден.");
     }
     throw error;
   }
+}
+
+function resolvePublicPath(urlPathname) {
+  const normalizedPath = urlPathname === "/" ? "/index.html" : urlPathname;
+  const decodedPath = decodeUrlComponent(normalizedPath);
+  const filePath = path.normalize(path.join(publicDir, decodedPath));
+  const relative = path.relative(publicDir, filePath);
+
+  if (relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw new HttpError(403, "Доступ к файлу запрещён.");
+  }
+
+  return filePath;
+}
+
+function parsePositiveInteger(value, fallback) {
+  const number = Number.parseInt(value, 10);
+  if (!Number.isFinite(number) || number <= 0) return fallback;
+  return number;
 }
