@@ -10,6 +10,11 @@ const els = {
   wordCount: document.querySelector("#wordCount"),
   wordsList: document.querySelector("#wordsList"),
   feedbackList: document.querySelector("#feedbackList"),
+  scenarioGenerationPanel: document.querySelector("#scenarioGenerationPanel"),
+  generationStatus: document.querySelector("#generationStatus"),
+  generationAttempt: document.querySelector("#generationAttempt"),
+  generationSteps: document.querySelector("#generationSteps"),
+  generationErrors: document.querySelector("#generationErrors"),
   characterName: document.querySelector("#characterName"),
   characterRole: document.querySelector("#characterRole"),
   topicTitle: document.querySelector("#topicTitle"),
@@ -58,6 +63,16 @@ const FIXED_ASSISTANT_WORDS = ["δεν", "καταλαβαίνω"];
 const state = {
   words: [],
   scenario: null,
+  scenarioGeneration: {
+    runId: "",
+    active: false,
+    attempt: 0,
+    status: "",
+    events: [],
+    validationErrors: [],
+    partialDraft: null,
+    restartCount: 0
+  },
   pc: null,
   dc: null,
   localStream: null,
@@ -106,7 +121,7 @@ async function init() {
 }
 
 function bindEvents() {
-  els.newConversationButton.addEventListener("click", createScenario);
+  els.newConversationButton.addEventListener("click", createScenarioWithProgress);
   els.startButton.addEventListener("click", startRealtime);
   els.stopButton.addEventListener("click", stopRealtime);
   els.clearFeedbackButton.addEventListener("click", () => {
@@ -165,7 +180,7 @@ function syncControls() {
     state.creatingScenario || state.startingRealtime || modelBusy;
   els.newConversationButton.setAttribute("aria-busy", String(state.creatingScenario));
   els.newConversationButton.textContent = state.creatingScenario
-    ? "Создание"
+    ? state.scenarioGeneration.status || "Создаю сценарий"
     : COPY.buttons.createScenario;
 
   els.startButton.disabled = state.startingRealtime || realtimeActive || modelBusy;
@@ -224,17 +239,22 @@ async function refreshStatus() {
   }
 }
 
-async function createScenario(options = {}) {
+async function createScenarioWithProgress(options = {}) {
   const { stopActiveSession = true, allowWhileStarting = false } = options;
   if (state.creatingScenario || (!allowWhileStarting && state.startingRealtime) || isModelBusy()) {
     return false;
   }
 
   state.creatingScenario = true;
+  resetScenarioGeneration();
+  state.scenarioGeneration.active = true;
+  state.scenarioGeneration.status = "Создаю сценарий";
+  renderScenarioGenerationPanel();
   syncControls();
   if (stopActiveSession) stopRealtime();
   try {
-    const result = await withModelRequest(() => postJson("/api/scenario", {}));
+    addFeedback("Сценарий", "Запускаю генерацию сценария.");
+    const result = await withModelRequest(() => streamScenarioGeneration());
     state.scenario = result;
     resetPlanProgress(result.scenario);
     renderScenario(result.scenario);
@@ -251,14 +271,289 @@ async function createScenario(options = {}) {
         .filter(Boolean)
         .join("\n")
     );
+    state.scenarioGeneration.status = "Сценарий готов";
+    state.scenarioGeneration.active = false;
+    renderScenarioGenerationPanel();
     return true;
   } catch (error) {
     addFeedback("Не удалось создать сценарий", error.message, "error");
+    state.scenarioGeneration.status = "Ошибка генерации";
+    state.scenarioGeneration.active = false;
+    renderScenarioGenerationPanel();
     return false;
   } finally {
     state.creatingScenario = false;
     syncControls();
   }
+}
+
+const createScenario = createScenarioWithProgress;
+
+async function streamScenarioGeneration() {
+  const response = await fetch("/api/scenario", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/x-ndjson"
+    },
+    body: "{}"
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data.error || response.statusText);
+  }
+  if (!response.body) {
+    throw new Error("Сервер не вернул поток генерации.");
+  }
+
+  let finalPayload = null;
+  await readNdjsonStream(response, (event) => {
+    const payload = handleScenarioGenerationEvent(event);
+    if (payload) finalPayload = payload;
+  });
+
+  if (!finalPayload) {
+    throw new Error("Генерация завершилась без готового сценария.");
+  }
+  return finalPayload;
+}
+
+async function readNdjsonStream(response, onEvent) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    let newlineIndex = buffer.indexOf("\n");
+    while (newlineIndex >= 0) {
+      const line = buffer.slice(0, newlineIndex).trim();
+      buffer = buffer.slice(newlineIndex + 1);
+      if (line) onEvent(JSON.parse(line));
+      newlineIndex = buffer.indexOf("\n");
+    }
+    if (done) break;
+  }
+
+  const tail = buffer.trim();
+  if (tail) onEvent(JSON.parse(tail));
+}
+
+function handleScenarioGenerationEvent(event) {
+  state.scenarioGeneration.events.push(event);
+  if (state.scenarioGeneration.events.length > 80) {
+    state.scenarioGeneration.events.shift();
+  }
+  if (event.runId) state.scenarioGeneration.runId = event.runId;
+  if (event.attempt) state.scenarioGeneration.attempt = event.attempt;
+  if (event.label) state.scenarioGeneration.status = event.label;
+  if (event.draft) {
+    state.scenarioGeneration.partialDraft = event.draft;
+    renderPartialScenarioDraft(event.draft);
+  }
+
+  if (event.type === "run_started") {
+    state.scenarioGeneration.status = event.label || "Создаю сценарий";
+  }
+  if (event.type === "attempt_started") {
+    state.scenarioGeneration.validationErrors = [];
+  }
+  if (event.type === "restart_started") {
+    state.scenarioGeneration.restartCount += 1;
+    state.scenarioGeneration.validationErrors = [];
+    addFeedback(
+      "Сценарий",
+      event.reason
+        ? `Попытка ${event.attempt - 1} остановлена: ${event.reason}. Запускаю попытку ${event.attempt}.`
+        : `Запускаю попытку ${event.attempt}.`,
+      "warning"
+    );
+  }
+  if (event.type === "validation_failed" || event.type === "tool_error") {
+    state.scenarioGeneration.validationErrors = event.errors || [];
+    state.scenarioGeneration.status = event.label || "Исправляю сценарий";
+  }
+  if (event.type === "validation_passed") {
+    state.scenarioGeneration.validationErrors = [];
+    state.scenarioGeneration.status = "Проверка пройдена";
+  }
+  if (event.type === "generation_failed") {
+    state.scenarioGeneration.validationErrors = event.errors || [];
+    state.scenarioGeneration.status = event.label || "Ошибка генерации";
+    renderScenarioGenerationPanel();
+    throw new Error(formatGenerationFailure(event));
+  }
+  if (event.type === "scenario_ready") {
+    state.scenarioGeneration.status = event.label || "Сценарий готов";
+    state.scenarioGeneration.active = false;
+    state.scenarioGeneration.validationErrors = [];
+    renderScenarioGenerationPanel();
+    return event.payload;
+  }
+
+  renderScenarioGenerationPanel();
+  syncControls();
+  return null;
+}
+
+function resetScenarioGeneration() {
+  state.scenarioGeneration = {
+    runId: "",
+    active: false,
+    attempt: 0,
+    status: "",
+    events: [],
+    validationErrors: [],
+    partialDraft: null,
+    restartCount: 0
+  };
+  renderScenarioGenerationPanel();
+}
+
+function renderScenarioGenerationPanel() {
+  const generation = state.scenarioGeneration;
+  const hasActivity = generation.active || generation.events.length > 0;
+  els.scenarioGenerationPanel.hidden = !hasActivity;
+  if (!hasActivity) return;
+
+  els.generationStatus.textContent = generation.status || "Генерация сценария";
+  els.generationAttempt.textContent = generation.attempt
+    ? `Попытка ${generation.attempt}${generation.restartCount ? ` · перезапусков ${generation.restartCount}` : ""}`
+    : "Подготовка";
+
+  const doneSteps = getCompletedGenerationSteps();
+  const activeStep = getActiveGenerationStep();
+  for (const item of els.generationSteps.querySelectorAll("[data-step]")) {
+    const step = item.dataset.step;
+    item.classList.toggle("generation-step--done", doneSteps.has(step));
+    item.classList.toggle("generation-step--active", step === activeStep);
+    item.classList.toggle(
+      "generation-step--error",
+      step === "validation" && generation.validationErrors.length > 0
+    );
+  }
+
+  if (generation.validationErrors.length) {
+    els.generationErrors.hidden = false;
+    els.generationErrors.replaceChildren(
+      ...generation.validationErrors.slice(0, 6).map((error) => {
+        const item = document.createElement("p");
+        const path = document.createElement("strong");
+        path.textContent = error.path || "scenario";
+        const message = document.createElement("span");
+        message.textContent = ` ${error.message || "Ошибка проверки"}`;
+        item.append(path, message);
+        return item;
+      })
+    );
+  } else {
+    els.generationErrors.hidden = true;
+    els.generationErrors.replaceChildren();
+  }
+}
+
+function getCompletedGenerationSteps() {
+  const draft = state.scenarioGeneration.partialDraft || {};
+  const done = new Set();
+  if (draft.topicTitle && draft.topicBrief && draft.difficulty) done.add("topic");
+  if (draft.characterName && draft.characterRole && draft.characterGender) done.add("character");
+  if (draft.learnerMission) done.add("mission");
+  if (Array.isArray(draft.conversationPlan) && draft.conversationPlan.length) done.add("plan");
+  if (Array.isArray(draft.targetWords) && draft.targetWords.length) done.add("targetWords");
+  if (state.scenarioGeneration.events.some((event) => event.type === "validation_passed")) {
+    done.add("validation");
+  }
+  return done;
+}
+
+function getActiveGenerationStep() {
+  const lastEvent = state.scenarioGeneration.events.at(-1);
+  if (!lastEvent) return "topic";
+  if (lastEvent.type === "validation_failed" || lastEvent.type === "validation_passed") {
+    return "validation";
+  }
+  if (lastEvent.field === "topic") return "character";
+  if (lastEvent.field === "character") return "mission";
+  if (lastEvent.field === "mission" || lastEvent.field === "starterGreek") return "plan";
+  if (lastEvent.field === "conversationPlan") return "targetWords";
+  if (lastEvent.field === "targetWords") return "validation";
+  return "topic";
+}
+
+function renderPartialScenarioDraft(draft) {
+  if (draft.characterName) {
+    els.characterName.textContent = draft.characterName;
+    els.characterRole.textContent = [
+      draft.characterRole,
+      formatCharacterGender(draft.characterGender) ? `Пол: ${formatCharacterGender(draft.characterGender)}` : "",
+      draft.characterPersonality
+    ]
+      .filter(Boolean)
+      .join(". ");
+  }
+  if (draft.topicTitle || draft.learnerMission) {
+    els.topicTitle.textContent = draft.topicTitle || "Тема выбирается";
+    els.learnerMission.textContent = draft.learnerMission || draft.topicBrief || "Задание формируется";
+  }
+  if (Array.isArray(draft.targetWords) && draft.targetWords.length) {
+    renderDraftTargetWords(draft.targetWords);
+  }
+  if (Array.isArray(draft.conversationPlan) && draft.conversationPlan.length) {
+    renderDraftPlan(draft.conversationPlan);
+  }
+  if (draft.starterGreek) {
+    setAssistantTranscript(draft.starterGreek);
+  }
+}
+
+function renderDraftTargetWords(words) {
+  const badge = document.createElement("span");
+  badge.className = "draft-badge";
+  badge.textContent = "не проверено";
+  els.targetWordsList.replaceChildren(
+    badge,
+    ...words.map((word) => {
+      const chip = document.createElement("span");
+      chip.textContent = word;
+      chip.lang = "el";
+      return chip;
+    })
+  );
+}
+
+function renderDraftPlan(plan) {
+  const badge = document.createElement("li");
+  badge.className = "generation-plan-note";
+  badge.textContent = "План собран, проверка ещё не завершена.";
+  els.learnerChecklist.replaceChildren(
+    badge,
+    ...plan.map((step, index) => {
+      const item = document.createElement("li");
+      item.className = "learner-checklist-item learner-checklist-item--pending";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.id = `draftLearnerChecklistStep${index + 1}`;
+      checkbox.disabled = true;
+
+      const label = document.createElement("label");
+      label.htmlFor = checkbox.id;
+      const task = document.createElement("strong");
+      task.textContent = step.learnerTask || `Шаг ${index + 1}`;
+      const signal = document.createElement("span");
+      signal.textContent = step.completionSignal || "";
+      label.append(task);
+      if (signal.textContent) label.append(signal);
+      item.append(checkbox, label);
+      return item;
+    })
+  );
+}
+
+function formatGenerationFailure(event) {
+  const firstError = Array.isArray(event.errors) ? event.errors[0] : null;
+  if (!firstError) return event.message || "Не удалось создать сценарий.";
+  return `${event.message || "Не удалось создать сценарий."} ${firstError.path}: ${firstError.message}`;
 }
 
 function renderScenario(scenario) {

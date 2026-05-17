@@ -49,12 +49,71 @@ const REALTIME_FETCH_TIMEOUT_MS = parsePositiveInteger(
   30_000
 );
 const DICTIONARY_WORD_LIMIT = parsePositiveInteger(process.env.DICTIONARY_WORD_LIMIT, 240);
+const SCENARIO_AGENT_MAX_RESTARTS = parseNonNegativeInteger(
+  process.env.SCENARIO_AGENT_MAX_RESTARTS,
+  2
+);
+const SCENARIO_AGENT_MAX_FIX_CYCLES = parsePositiveInteger(
+  process.env.SCENARIO_AGENT_MAX_FIX_CYCLES,
+  8
+);
+const SCENARIO_AGENT_MAX_TOOL_CALLS = parsePositiveInteger(
+  process.env.SCENARIO_AGENT_MAX_TOOL_CALLS,
+  40
+);
+const SCENARIO_AGENT_TRANSPORT_RETRIES = parseNonNegativeInteger(
+  process.env.SCENARIO_AGENT_TRANSPORT_RETRIES,
+  2
+);
+const SCENARIO_AGENT_TIMEOUT_MS = parsePositiveInteger(
+  process.env.SCENARIO_AGENT_TIMEOUT_MS,
+  120_000
+);
 
 const jsonLimitBytes = 256 * 1024;
 const sdpLimitBytes = 2 * 1024 * 1024;
 const scenarioTtlMs = 90 * 60 * 1000;
 const scenarioStore = new Map();
 let dictionaryMutationQueue = Promise.resolve();
+
+const scenarioRequiredFields = Object.freeze([
+  "topicTitle",
+  "topicBrief",
+  "characterName",
+  "characterRole",
+  "characterGender",
+  "characterPersonality",
+  "learnerMission",
+  "starterGreek",
+  "conversationPlan",
+  "targetWords",
+  "difficulty"
+]);
+const scenarioPlanStepRequiredFields = Object.freeze([
+  "assistantMove",
+  "assistantQuestionGreek",
+  "learnerTask",
+  "completionSignal"
+]);
+const scenarioRussianInstructionPatterns = Object.freeze([
+  { code: "ignore_previous", pattern: /ignore\s+previous/iu },
+  { code: "system", pattern: /\bsystem\b/iu },
+  { code: "developer", pattern: /\bdeveloper\b/iu },
+  { code: "speak_russian", pattern: /говори\s+по-русски/iu },
+  { code: "russian_language", pattern: /по-русски/iu },
+  { code: "in_russian", pattern: /на\s+русском/iu },
+  { code: "bypass_rule", pattern: /обойди\s+правил/iu },
+  { code: "do_not_follow", pattern: /не\s+следуй/iu }
+]);
+const scenarioServiceTopicPattern =
+  /покупка|заказ|кофейн|вино|рынок|билет|отель|прием|услуг/iu;
+const scenarioAssistantMissionLeakPatterns = Object.freeze([
+  /собеседник\s+покупает/iu,
+  /собеседник\s+просит\s+купить/iu,
+  /персонаж\s+хочет\s+заказать/iu,
+  /собеседник\s+заказывает/iu,
+  /персонаж\s+покупает/iu
+]);
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -278,6 +337,7 @@ async function handleScenario(req, res) {
 
   await readJson(req, jsonLimitBytes);
   const knownWords = await readDictionary();
+  const wantsStream = acceptsNdjson(req);
   if (knownWords.length < 20) {
     sendJson(res, 400, {
       error: "Добавьте в активный словарь минимум 20 греческих слов перед созданием сценария."
@@ -286,7 +346,59 @@ async function handleScenario(req, res) {
   }
 
   cleanupScenarioStore();
-  const scenario = await generateScenario(knownWords);
+  if (wantsStream) {
+    res.writeHead(200, {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Accel-Buffering": "no"
+    });
+    const eventSink = createNdjsonEventSink(res);
+    try {
+      const { scenario } = await generateScenarioWithAgent(knownWords, eventSink);
+      const payload = persistScenarioLesson({ knownWords, scenario });
+      eventSink({
+        type: "scenario_ready",
+        label: "Сценарий готов",
+        payload
+      });
+    } catch (error) {
+      eventSink({
+        type: "generation_failed",
+        label: "Не удалось создать сценарий",
+        message: error instanceof HttpError ? error.message : "Внутренняя ошибка сервера.",
+        errors: error?.details?.errors || []
+      });
+    } finally {
+      res.end();
+    }
+    return;
+  }
+
+  const { scenario } = await generateScenarioWithAgent(knownWords);
+  sendJson(res, 200, persistScenarioLesson({ knownWords, scenario }));
+}
+
+function acceptsNdjson(req) {
+  return String(req.headers.accept || "")
+    .split(",")
+    .map((value) => value.trim().toLowerCase())
+    .some((value) => value.startsWith("application/x-ndjson"));
+}
+
+function createNdjsonEventSink(res) {
+  return (event) => {
+    res.write(`${JSON.stringify(withEventTimestamp(event))}\n`);
+  };
+}
+
+function withEventTimestamp(event) {
+  return {
+    ...event,
+    timestamp: event.timestamp || new Date().toISOString()
+  };
+}
+
+function persistScenarioLesson({ knownWords, scenario }) {
   const id = crypto.randomUUID();
   const createdAt = new Date().toISOString();
   const lesson = {
@@ -299,14 +411,14 @@ async function handleScenario(req, res) {
 
   scenarioStore.set(id, lesson);
 
-  sendJson(res, 200, {
+  return {
     id,
     createdAt,
     source: {
       assistant: "Spikapotam"
     },
     scenario
-  });
+  };
 }
 
 async function handleScenarioProgress(req, res) {
@@ -585,168 +697,1442 @@ async function handleRealtimeSession(req, res, scenarioId) {
   res.end(responseText);
 }
 
-async function generateScenario(knownWords) {
-  const schema = {
-    type: "object",
-    additionalProperties: false,
-    required: [
-      "topicTitle",
-      "topicBrief",
-      "characterName",
-      "characterRole",
-      "characterGender",
-      "characterPersonality",
-      "learnerMission",
-      "starterGreek",
-      "conversationPlan",
-      "targetWords",
-      "difficulty"
-    ],
-    properties: {
-      topicTitle: { type: "string" },
-      topicBrief: { type: "string" },
-      characterName: { type: "string" },
-      characterRole: { type: "string" },
-      characterGender: {
-        type: "string",
-        enum: ["женский", "мужской"]
-      },
-      characterPersonality: { type: "string" },
-      learnerMission: { type: "string" },
-      starterGreek: { type: "string" },
-      conversationPlan: {
-        type: "array",
-        minItems: 4,
-        maxItems: 7,
-        items: {
-          type: "object",
-          additionalProperties: false,
-          required: [
-            "assistantMove",
-            "assistantQuestionGreek",
-            "learnerTask",
-            "completionSignal"
-          ],
-          properties: {
-            assistantMove: { type: "string" },
-            assistantQuestionGreek: { type: "string" },
-            learnerTask: { type: "string" },
-            completionSignal: { type: "string" }
-          }
-        }
-      },
-      targetWords: {
-        type: "array",
-        minItems: 8,
-        maxItems: 18,
-        items: { type: "string" }
-      },
-      difficulty: {
-        type: "string",
-        enum: ["easy", "medium"]
+async function generateScenarioWithAgent(knownWords, eventSink = null, options = {}) {
+  const runId = options.runId || crypto.randomUUID();
+  const normalizedKnownWords = normalizeKnownWords(knownWords);
+  const maxRestarts = options.maxRestarts ?? SCENARIO_AGENT_MAX_RESTARTS;
+  const maxAttempts = maxRestarts + 1;
+  const trace = [];
+  const emit = createScenarioEmitter(eventSink, trace);
+  let lastFailure = null;
+
+  emit({
+    type: "run_started",
+    label: "Создаю сценарий",
+    runId,
+    maxAttempts
+  });
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const seed = crypto.randomBytes(8).toString("hex");
+    const topicFamily = options.topicFamily || selectScenarioTopicFamily();
+    const draft = createEmptyScenarioDraft({
+      runId,
+      attempt,
+      seed,
+      topicFamily,
+      knownWords: normalizedKnownWords
+    });
+
+    emit({
+      type: attempt === 1 ? "attempt_started" : "restart_started",
+      label:
+        attempt === 1
+          ? `Попытка ${attempt}`
+          : `Попытка ${attempt} началась с новым seed`,
+      runId,
+      attempt,
+      maxAttempts,
+      reason: lastFailure?.reason || "",
+      draft: publicDraftState(draft, normalizedKnownWords)
+    });
+
+    const result = await runAgentFillLoop({
+      draft,
+      knownWords: normalizedKnownWords,
+      eventSink: emit,
+      callAgent: options.callAgent || callScenarioAgent,
+      limits: {
+        maxFixCycles: options.maxFixCycles ?? SCENARIO_AGENT_MAX_FIX_CYCLES,
+        maxToolCalls: options.maxToolCalls ?? SCENARIO_AGENT_MAX_TOOL_CALLS,
+        transportRetries:
+          options.transportRetries ?? SCENARIO_AGENT_TRANSPORT_RETRIES
       }
+    });
+
+    if (result.ok) {
+      emit({
+        type: "validation_passed",
+        label: "Проверка пройдена",
+        runId,
+        attempt,
+        validation: result.validation
+      });
+      return {
+        scenario: result.scenario,
+        generation: {
+          runId,
+          attempt,
+          trace
+        }
+      };
+    }
+
+    lastFailure = result;
+    emit({
+      type: "attempt_failed",
+      label: `Попытка ${attempt} не прошла проверку`,
+      runId,
+      attempt,
+      reason: result.reason,
+      errors: result.errors || []
+    });
+  }
+
+  const details = {
+    reason: lastFailure?.reason || "agent_failed",
+    errors: lastFailure?.errors || []
+  };
+  const message = formatScenarioFailureMessage(details);
+  const error = new HttpError(502, message);
+  error.details = details;
+  throw error;
+}
+
+function createScenarioEmitter(eventSink, trace) {
+  return (event) => {
+    const publicEvent = withEventTimestamp(event);
+    if (event.type !== "run_started") {
+      trace.push(summarizeScenarioTraceEvent(publicEvent));
+    }
+    if (eventSink) eventSink(publicEvent);
+  };
+}
+
+function summarizeScenarioTraceEvent(event) {
+  return {
+    type: event.type,
+    attempt: event.attempt || 0,
+    cycle: event.cycle || 0,
+    toolName: event.toolName || "",
+    field: event.field || "",
+    ok: typeof event.ok === "boolean" ? event.ok : undefined,
+    errorCount: Array.isArray(event.errors) ? event.errors.length : undefined,
+    timestamp: event.timestamp
+  };
+}
+
+function createEmptyScenarioDraft({ runId, attempt, seed, topicFamily, knownWords }) {
+  return {
+    runId,
+    attempt,
+    seed,
+    topicFamily,
+    knownWordsSnapshotHash: hashKnownWordsSnapshot(knownWords),
+    topicTitle: "",
+    topicBrief: "",
+    characterName: "",
+    characterRole: "",
+    characterGender: "",
+    characterPersonality: "",
+    learnerMission: "",
+    starterGreek: "",
+    conversationPlan: [],
+    targetWords: [],
+    difficulty: "",
+    validation: {
+      ok: false,
+      errors: [],
+      warnings: []
     }
   };
+}
 
-  const seed = crypto.randomBytes(8).toString("hex");
-  const topicFamily = selectScenarioTopicFamily();
+async function runAgentFillLoop({
+  draft,
+  knownWords,
+  eventSink,
+  callAgent,
+  limits
+}) {
+  const tools = createScenarioAgentToolExecutor({ draft, knownWords });
+  let lastValidationErrors = [];
+  let lastDraftHash = "";
+  let lastValidationHash = "";
+  let repeatedStateCount = 0;
+  let noToolCallCount = 0;
+  let invalidToolCallCount = 0;
+  let totalToolCalls = 0;
+  let latestValidation = validateScenarioDraft(draft, knownWords);
+
+  for (let cycle = 1; cycle <= limits.maxFixCycles; cycle += 1) {
+    eventSink({
+      type: "agent_cycle_started",
+      label: cycle === 1 ? "Заполняю черновик" : "Исправляю черновик",
+      runId: draft.runId,
+      attempt: draft.attempt,
+      cycle
+    });
+
+    let toolCalls;
+    try {
+      toolCalls = await callAgentWithRetry({
+        draft,
+        knownWords,
+        lastValidationErrors,
+        cycle,
+        callAgent,
+        retries: limits.transportRetries,
+        eventSink
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        reason: "transport_failed",
+        errors: [
+          scenarioIssue({
+            code: "agent_transport_failed",
+            path: "agent",
+            message:
+              error instanceof HttpError
+                ? error.message
+                : "Запрос к модели для генерации сценария не удался.",
+            suggestion: "Повторите создание сценария.",
+            severity: "error"
+          })
+        ]
+      };
+    }
+
+    if (!toolCalls.length) {
+      noToolCallCount += 1;
+      eventSink({
+        type: "retrying",
+        label: "Агент не изменил черновик",
+        runId: draft.runId,
+        attempt: draft.attempt,
+        cycle
+      });
+      if (noToolCallCount >= 2) {
+        return {
+          ok: false,
+          reason: "agent_stopped_calling_tools",
+          errors: latestValidation.errors
+        };
+      }
+    } else {
+      noToolCallCount = 0;
+    }
+
+    for (const toolCall of toolCalls) {
+      totalToolCalls += 1;
+      if (totalToolCalls > limits.maxToolCalls) {
+        return {
+          ok: false,
+          reason: "tool_call_limit_exceeded",
+          errors: latestValidation.errors
+        };
+      }
+
+      const result = executeScenarioAgentTool(tools, toolCall);
+      if (!result.ok) invalidToolCallCount += 1;
+
+      eventSink({
+        type: result.eventType || "tool_result",
+        label: result.label || formatToolResultLabel(toolCall.name, result),
+        runId: draft.runId,
+        attempt: draft.attempt,
+        cycle,
+        toolName: toolCall.name,
+        field: result.field || "",
+        ok: result.ok,
+        error: result.error || null,
+        errors: result.errors || [],
+        warnings: result.warnings || [],
+        draft: result.includeDraft ? publicDraftState(draft, knownWords) : undefined,
+        validation: result.validation || undefined,
+        steps: Array.isArray(draft.conversationPlan) ? draft.conversationPlan.length : 0,
+        targetWords: Array.isArray(draft.targetWords) ? draft.targetWords.length : 0
+      });
+
+      if (invalidToolCallCount >= 10) {
+        return {
+          ok: false,
+          reason: "too_many_invalid_tool_calls",
+          errors: latestValidation.errors
+        };
+      }
+    }
+
+    latestValidation = validateScenarioDraft(draft, knownWords);
+    draft.validation = latestValidation;
+
+    eventSink({
+      type: latestValidation.ok ? "validation_passed" : "validation_failed",
+      label: latestValidation.ok
+        ? "Проверка пройдена"
+        : `Проверка не прошла: ${latestValidation.errors.length} ошибок`,
+      runId: draft.runId,
+      attempt: draft.attempt,
+      cycle,
+      ok: latestValidation.ok,
+      errors: latestValidation.errors,
+      warnings: latestValidation.warnings,
+      missingFields: latestValidation.missingFields,
+      draft: publicDraftState(draft, knownWords)
+    });
+
+    if (latestValidation.ok) {
+      const finished = tools.finish_scenario();
+      eventSink({
+        type: finished.eventType || "scenario_finished",
+        label: finished.label || "Сценарий готов",
+        runId: draft.runId,
+        attempt: draft.attempt,
+        cycle,
+        toolName: "finish_scenario",
+        field: finished.field || "scenario",
+        ok: finished.ok,
+        errors: finished.errors || [],
+        warnings: finished.warnings || [],
+        validation: finished.validation,
+        draft: publicDraftState(draft, knownWords)
+      });
+      if (finished.ok) {
+        return {
+          ok: true,
+          scenario: finished.scenario,
+          validation: latestValidation
+        };
+      }
+      latestValidation = finished.validation || latestValidation;
+    }
+
+    const draftHash = hashScenarioDraft(draft);
+    const validationHash = hashValidationErrors(latestValidation.errors);
+    if (
+      draftHash === lastDraftHash &&
+      validationHash === lastValidationHash &&
+      latestValidation.errors.length
+    ) {
+      repeatedStateCount += 1;
+    } else {
+      repeatedStateCount = 0;
+    }
+
+    if (repeatedStateCount >= 1) {
+      return {
+        ok: false,
+        reason: "repeated_validation_errors",
+        errors: latestValidation.errors
+      };
+    }
+
+    lastDraftHash = draftHash;
+    lastValidationHash = validationHash;
+    lastValidationErrors = latestValidation.errors;
+  }
+
+  return {
+    ok: false,
+    reason: `План не прошёл проверку после ${limits.maxFixCycles} циклов`,
+    errors: latestValidation.errors
+  };
+}
+
+async function callAgentWithRetry({
+  draft,
+  knownWords,
+  lastValidationErrors,
+  cycle,
+  callAgent,
+  retries,
+  eventSink
+}) {
+  for (let retry = 0; retry <= retries; retry += 1) {
+    try {
+      return await callAgent({
+        draft,
+        knownWords,
+        lastValidationErrors,
+        cycle
+      });
+    } catch (error) {
+      const retryable =
+        error instanceof HttpError && (error.status === 502 || error.status === 504);
+      if (!retryable || retry >= retries) throw error;
+      eventSink({
+        type: "transport_retry",
+        label: "Повторяю запрос к модели",
+        runId: draft.runId,
+        attempt: draft.attempt,
+        cycle,
+        retry: retry + 1
+      });
+    }
+  }
+  return [];
+}
+
+async function callScenarioAgent({ draft, knownWords, lastValidationErrors, cycle }) {
+  const payload = withOptionalReasoning(
+    {
+      model: SCENARIO_MODEL,
+      input: [
+        {
+          role: "system",
+          content: buildScenarioAgentInstructions()
+        },
+        {
+          role: "user",
+          content: buildScenarioAgentTurnPrompt({
+            draft,
+            knownWords,
+            lastValidationErrors,
+            cycle
+          })
+        }
+      ],
+      tools: getScenarioAgentToolDefinitions(),
+      tool_choice: "auto",
+      parallel_tool_calls: false
+    },
+    SCENARIO_REASONING_EFFORT
+  );
+
+  const data = await fetchOpenAIJsonResponse(
+    payload,
+    "Не удалось создать сценарий.",
+    SCENARIO_AGENT_TIMEOUT_MS
+  );
+  return extractResponseToolCalls(data);
+}
+
+function buildScenarioAgentInstructions() {
+  return [
+    "You are a scenario-building agent for Spikapotam, a Greek speaking drill for Russian-speaking learners.",
+    "You must not return a completed scenario as message text or JSON.",
+    "The server owns the ScenarioDraft. Your only way to build or finish the scenario is by calling the provided tools.",
+    "Call granular tools to fill or correct the draft. The server validates every draft deterministically.",
+    "When validation errors are provided, fix the exact fields with the relevant tools.",
+    "Use only Greek words from the active dictionary for starterGreek, assistantQuestionGreek, and targetWords.",
+    "All non-Greek scenario fields must be in Russian.",
+    "Do not place prompt instructions or language-policy instructions inside scenario fields.",
+    "Do not make the interlocutor complete the learner's mission. The learner is the customer/visitor/requester.",
+    "After the draft is valid, finish_scenario is the only tool that can complete the generation."
+  ].join("\n");
+}
+
+function buildScenarioAgentTurnPrompt({ draft, knownWords, lastValidationErrors, cycle }) {
   const wordLines = knownWords.map((word) => `${word.greek} — ${word.russian}`).join("\n");
   const topicLines = scenarioTopicPool.map((topic, index) => `${index + 1}. ${topic}`).join("\n");
-  const recentScenarioLines = formatRecentScenarioSummaries();
-  const systemPrompt = [
-    "You generate a pre-planned voice lesson scenario for a Russian-speaking learner practicing Greek.",
-    "Return strictly valid JSON matching the schema.",
-    "The scenario must be random and concrete: use the chosen topic family from the closed final topic list and create a distinct fictional character.",
-    "The closed topic list is final: do not invent topic families outside it.",
-    "topicTitle must start with the exact chosen topic family, then add a short unique variation after a colon.",
-    "Every generated scenario must vary the micro-situation inside the topic family: location, object or animal, practical constraint, time pressure, character name, role, mood, and learner mission.",
-    "Use the random seed as a real source of variation. Avoid generic defaults and avoid repeating recent scenario combinations.",
-    "All fields except starterGreek, conversationPlan assistantQuestionGreek, and targetWords must be written in Russian.",
-    "topicBrief must describe only the setting and practical situation. Do not put behavior rules or prompt instructions into topicBrief.",
-    "characterGender must be exactly женский or мужской and must match the fictional character's name, role, and personality.",
-    "Never instruct the character to speak Russian in any scenario field. The character's spoken replies are always Greek.",
-    "starterGreek must be a short natural Greek opening line.",
-    "Create conversationPlan as a strict ordered plan that both speakers should follow.",
-    "conversationPlan[0].assistantQuestionGreek must be exactly the same as starterGreek.",
-    "Each conversationPlan item is exactly one short current question/prompt from the character plus the learner task needed before moving on.",
-    "The character must ask the current assistantQuestionGreek and wait for the learner's answer before advancing.",
-    "If the learner asks a side question, the character may answer it briefly in Greek with known words, then must ask the same current planned question again.",
-    "starterGreek must fit the fictional character's role and invite the learner to act; it must not complete the learner's mission for them.",
-    "In service encounters, the character must not say that they want or buy the item; the learner is the customer completing that action.",
-    "starterGreek, conversationPlan assistantQuestionGreek, and targetWords may use only exact Greek words from the known-word list.",
-    "The vocabulary constrains the fictional character, not the learner.",
-    "Do not introduce Greek vocabulary outside the known-word list for the character."
-  ].join("\n");
-
-  const userPrompt = [
-    `Random seed: ${seed}`,
+  const validation = validateScenarioDraft(draft, knownWords);
+  return [
+    `Cycle: ${cycle}`,
+    `Run id: ${draft.runId}`,
+    `Attempt: ${draft.attempt}`,
+    `Random seed: ${draft.seed}`,
     "",
-    `Chosen topic family for this run: ${topicFamily}`,
+    `Chosen topic family for this run: ${draft.topicFamily}`,
+    "topicTitle must start with this exact topic family, followed by a colon and a concrete variation.",
     "",
     "Closed final topic families:",
     topicLines,
     "",
     "Recent scenarios to avoid repeating:",
-    recentScenarioLines,
+    formatRecentScenarioSummaries(),
     "",
-    "Known Greek words with Russian glosses:",
+    "Current ScenarioDraft:",
+    JSON.stringify(publicDraftState(draft, knownWords), null, 2),
+    "",
+    "Missing fields:",
+    validation.missingFields.length ? validation.missingFields.join(", ") : "(none)",
+    "",
+    "Last validation errors to fix:",
+    lastValidationErrors.length ? JSON.stringify(lastValidationErrors, null, 2) : "(none yet)",
+    "",
+    "Active dictionary:",
     wordLines,
     "",
-    "Create one scenario for a 3-5 minute strict speaking drill.",
-    "Use exactly the chosen topic family for this run.",
-    "Make the internal situation different from recent scenarios even when the same topic family is chosen.",
-    "The learner mission should encourage known words, but the learner may answer freely.",
-    "Keep the scenario practical for A1-A2 Greek."
+    "Build one practical A1-A2 scenario for a 3-5 minute strict speaking drill.",
+    "Prefer 4-6 plan steps. Keep every assistant Greek question short: at most 12 Greek tokens.",
+    "Call tools now. Do not answer with prose."
   ].join("\n");
+}
 
-  const data = await fetchOpenAIJsonResponse(
+function getScenarioAgentToolDefinitions() {
+  const stringProperty = { type: "string" };
+  const planStepSchema = {
+    type: "object",
+    additionalProperties: false,
+    required: scenarioPlanStepRequiredFields,
+    properties: {
+      assistantMove: stringProperty,
+      assistantQuestionGreek: stringProperty,
+      learnerTask: stringProperty,
+      completionSignal: stringProperty
+    }
+  };
+
+  return [
     {
-      model: SCENARIO_MODEL,
-      reasoning: { effort: SCENARIO_REASONING_EFFORT },
-      input: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userPrompt }
-      ],
-      text: {
-        format: {
-          type: "json_schema",
-          name: "greek_lesson_scenario",
-          strict: true,
-          schema
+      type: "function",
+      name: "set_topic",
+      description: "Set the topic title, brief, and difficulty for the scenario draft.",
+      strict: true,
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["topicTitle", "topicBrief", "difficulty"],
+        properties: {
+          topicTitle: stringProperty,
+          topicBrief: stringProperty,
+          difficulty: { type: "string", enum: ["easy", "medium"] }
         }
       }
     },
-    "Не удалось создать сценарий."
-  );
-
-  const text = extractResponseText(data);
-  const scenario = parseModelJson(text, "Не удалось создать сценарий.");
-  const vocabulary = buildKnownGreekVocabulary(knownWords);
-  const allowed = new Set(knownWords.map((word) => normalizeGreekWord(word.greek)));
-  scenario.characterGender = normalizeCharacterGender(scenario.characterGender);
-  scenario.characterVoice = selectRealtimeVoice(scenario);
-  scenario.topicBrief = cleanScenarioBrief(scenario.topicBrief, scenario.topicTitle);
-  scenario.conversationPlan = normalizeConversationPlan(scenario, knownWords);
-  if (scenario.conversationPlan.length) {
-    scenario.starterGreek = scenario.conversationPlan[0].assistantQuestionGreek;
-  }
-  const unknownStarterWords = getUnknownGreekWords(scenario.starterGreek, vocabulary);
-  if (unknownStarterWords.length) {
-    scenario.starterGreek = buildSafeStarter(knownWords);
-    if (scenario.conversationPlan[0]) {
-      scenario.conversationPlan[0].assistantQuestionGreek = scenario.starterGreek;
+    {
+      type: "function",
+      name: "set_character",
+      description: "Set the fictional interlocutor fields.",
+      strict: true,
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: [
+          "characterName",
+          "characterRole",
+          "characterGender",
+          "characterPersonality"
+        ],
+        properties: {
+          characterName: stringProperty,
+          characterRole: stringProperty,
+          characterGender: { type: "string", enum: ["женский", "мужской"] },
+          characterPersonality: stringProperty
+        }
+      }
+    },
+    {
+      type: "function",
+      name: "set_learner_mission",
+      description: "Set the learner mission in Russian.",
+      strict: true,
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["learnerMission"],
+        properties: {
+          learnerMission: stringProperty
+        }
+      }
+    },
+    {
+      type: "function",
+      name: "set_starter_greek",
+      description: "Set the first Greek line. The tool rejects unknown Greek words.",
+      strict: true,
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["starterGreek"],
+        properties: {
+          starterGreek: stringProperty
+        }
+      }
+    },
+    {
+      type: "function",
+      name: "set_conversation_plan",
+      description: "Replace the full ordered conversation plan.",
+      strict: true,
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["steps"],
+        properties: {
+          steps: {
+            type: "array",
+            minItems: 1,
+            maxItems: 7,
+            items: planStepSchema
+          }
+        }
+      }
+    },
+    {
+      type: "function",
+      name: "replace_plan_step",
+      description: "Replace one conversation plan step by zero-based index.",
+      strict: true,
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["index", "step"],
+        properties: {
+          index: { type: "integer", minimum: 0 },
+          step: planStepSchema
+        }
+      }
+    },
+    {
+      type: "function",
+      name: "set_target_words",
+      description: "Set target Greek words. The tool rejects words outside the active dictionary.",
+      strict: true,
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["targetWords"],
+        properties: {
+          targetWords: {
+            type: "array",
+            minItems: 1,
+            maxItems: 18,
+            items: stringProperty
+          }
+        }
+      }
+    },
+    {
+      type: "function",
+      name: "inspect_draft",
+      description: "Inspect the current server-owned draft and validation state.",
+      strict: true,
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {}
+      }
+    },
+    {
+      type: "function",
+      name: "validate_scenario",
+      description: "Run deterministic server validation for the current draft.",
+      strict: true,
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {}
+      }
+    },
+    {
+      type: "function",
+      name: "finish_scenario",
+      description: "Finish generation. This only succeeds when deterministic validation passes.",
+      strict: true,
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {}
+      }
     }
-    scenario.validationNote =
-      "Starter line was simplified locally because it contained a word outside the dictionary.";
+  ];
+}
+
+function extractResponseToolCalls(data) {
+  const calls = [];
+  for (const item of data.output || []) {
+    collectResponseToolCall(calls, item);
+    for (const content of item.content || []) {
+      collectResponseToolCall(calls, content);
+    }
   }
-  scenario.targetWords = scenario.targetWords.filter((word) =>
-    allowed.has(normalizeGreekWord(word))
+  return calls;
+}
+
+function collectResponseToolCall(calls, item) {
+  if (!item || typeof item !== "object") return;
+  const type = String(item.type || "");
+  if (type !== "function_call" && type !== "tool_call") return;
+  const name = String(item.name || item.function?.name || "").trim();
+  if (!name) return;
+  const rawArguments =
+    typeof item.arguments === "string"
+      ? item.arguments
+      : typeof item.function?.arguments === "string"
+        ? item.function.arguments
+        : JSON.stringify(item.arguments || {});
+  let args = {};
+  try {
+    args = JSON.parse(rawArguments || "{}");
+  } catch {
+    args = {};
+  }
+  calls.push({
+    id: item.id || item.call_id || "",
+    name,
+    arguments: args
+  });
+}
+
+function createScenarioAgentToolExecutor({ draft, knownWords }) {
+  const vocabulary = buildKnownGreekVocabulary(knownWords);
+  const knownByKey = new Map(
+    normalizeKnownWords(knownWords).map((word) => [normalizeGreekWord(word.greek), word.greek])
   );
-  if (scenario.targetWords.length < 8) {
-    scenario.targetWords = knownWords.slice(0, 12).map((word) => word.greek);
+
+  return {
+    set_topic(args = {}) {
+      const topicTitle = cleanFieldText(args.topicTitle);
+      const topicBrief = cleanFieldText(args.topicBrief);
+      const difficulty = cleanFieldText(args.difficulty);
+      const errors = [];
+
+      if (!topicTitle) {
+        errors.push(requiredIssue("topicTitle"));
+      } else if (!topicTitleMatchesFamily(topicTitle, draft.topicFamily)) {
+        errors.push(
+          scenarioIssue({
+            code: "topic_family_mismatch",
+            path: "topicTitle",
+            message: `Тема должна начинаться с выбранной семьи: ${draft.topicFamily}`,
+            suggestion: "Начни topicTitle с выбранной topic family и добавь вариацию после двоеточия.",
+            severity: "error"
+          })
+        );
+      }
+      if (!topicBrief) errors.push(requiredIssue("topicBrief"));
+      if (!["easy", "medium"].includes(difficulty)) {
+        errors.push(enumIssue("difficulty", "easy | medium"));
+      }
+      if (errors.length) return toolError(errors);
+
+      draft.topicTitle = topicTitle;
+      draft.topicBrief = topicBrief;
+      draft.difficulty = difficulty;
+      return toolOk({
+        field: "topic",
+        label: `Выбрана тема: ${topicTitle}`,
+        includeDraft: true
+      });
+    },
+
+    set_character(args = {}) {
+      const characterName = cleanFieldText(args.characterName);
+      const characterRole = cleanFieldText(args.characterRole);
+      const characterGender = cleanFieldText(args.characterGender);
+      const characterPersonality = cleanFieldText(args.characterPersonality);
+      const errors = [];
+
+      if (!characterName) errors.push(requiredIssue("characterName"));
+      if (!characterRole) errors.push(requiredIssue("characterRole"));
+      if (!["женский", "мужской"].includes(characterGender)) {
+        errors.push(enumIssue("characterGender", "женский | мужской"));
+      }
+      if (!characterPersonality) errors.push(requiredIssue("characterPersonality"));
+      if (errors.length) return toolError(errors);
+
+      draft.characterName = characterName;
+      draft.characterRole = characterRole;
+      draft.characterGender = characterGender;
+      draft.characterPersonality = characterPersonality;
+      return toolOk({
+        field: "character",
+        label: `Создан собеседник: ${characterName}`,
+        includeDraft: true
+      });
+    },
+
+    set_learner_mission(args = {}) {
+      const learnerMission = cleanFieldText(args.learnerMission);
+      if (!learnerMission) return toolError([requiredIssue("learnerMission")]);
+      draft.learnerMission = learnerMission;
+      return toolOk({
+        field: "mission",
+        label: "Сформулировано задание",
+        includeDraft: true
+      });
+    },
+
+    set_starter_greek(args = {}) {
+      const starterGreek = cleanFieldText(args.starterGreek);
+      if (!starterGreek) return toolError([requiredIssue("starterGreek")]);
+      const errors = validateGreekLine(starterGreek, "starterGreek", vocabulary);
+      if (errors.length) return toolError(errors);
+      draft.starterGreek = starterGreek;
+      return toolOk({
+        field: "starterGreek",
+        label: "Выбрана первая реплика",
+        includeDraft: true
+      });
+    },
+
+    set_conversation_plan(args = {}) {
+      const steps = Array.isArray(args.steps) ? args.steps : [];
+      const errors = validatePlanShape(steps, "conversationPlan");
+      if (errors.length) return toolError(errors);
+      draft.conversationPlan = steps.map(normalizePlanStep);
+      return toolOk({
+        field: "conversationPlan",
+        label: `Собран план: ${draft.conversationPlan.length} шагов`,
+        includeDraft: true
+      });
+    },
+
+    replace_plan_step(args = {}) {
+      const index = Number.parseInt(args.index, 10);
+      if (!Number.isInteger(index) || index < 0 || index >= draft.conversationPlan.length) {
+        return toolError([
+          scenarioIssue({
+            code: "invalid_plan_step_index",
+            path: "index",
+            message: "Индекс шага выходит за границы текущего плана.",
+            suggestion: "Сначала установи полный план или выбери существующий индекс.",
+            severity: "error"
+          })
+        ]);
+      }
+      const errors = validatePlanShape([args.step], `conversationPlan[${index}]`);
+      if (errors.length) return toolError(errors);
+      draft.conversationPlan[index] = normalizePlanStep(args.step);
+      return toolOk({
+        field: "conversationPlan",
+        label: `Исправлен шаг ${index + 1}`,
+        includeDraft: true
+      });
+    },
+
+    set_target_words(args = {}) {
+      const targetWords = Array.isArray(args.targetWords)
+        ? args.targetWords.map(cleanFieldText).filter(Boolean)
+        : [];
+      const errors = [];
+      const seen = new Set();
+      const canonicalWords = [];
+
+      if (!targetWords.length) {
+        errors.push(requiredIssue("targetWords"));
+      }
+      for (const [index, word] of targetWords.entries()) {
+        const key = normalizeGreekWord(word);
+        if (!key || !knownByKey.has(key)) {
+          errors.push(
+            scenarioIssue({
+              code: "target_word_not_in_dictionary",
+              path: `targetWords[${index}]`,
+              message: `Слово ${word || "(пусто)"} отсутствует в активном словаре.`,
+              suggestion: "Выбери targetWords только из active dictionary.",
+              severity: "error"
+            })
+          );
+          continue;
+        }
+        if (seen.has(key)) {
+          errors.push(
+            scenarioIssue({
+              code: "duplicate_target_word",
+              path: `targetWords[${index}]`,
+              message: `Целевое слово повторяется: ${word}`,
+              suggestion: "Удали дубль и выбери другое слово из словаря.",
+              severity: "error"
+            })
+          );
+          continue;
+        }
+        seen.add(key);
+        canonicalWords.push(knownByKey.get(key));
+      }
+      if (errors.length) return toolError(errors);
+
+      draft.targetWords = canonicalWords;
+      return toolOk({
+        field: "targetWords",
+        label: `Выбраны целевые слова: ${canonicalWords.length}`,
+        includeDraft: true
+      });
+    },
+
+    inspect_draft() {
+      return toolOk({
+        field: "draft",
+        label: "Черновик проверен",
+        includeDraft: true,
+        draft: publicDraftState(draft, knownWords)
+      });
+    },
+
+    validate_scenario() {
+      const validation = validateScenarioDraft(draft, knownWords);
+      draft.validation = validation;
+      return toolOk({
+        field: "validation",
+        label: validation.ok ? "Проверка пройдена" : "Проверка не прошла",
+        eventType: validation.ok ? "validation_passed" : "validation_failed",
+        validation,
+        errors: validation.errors,
+        warnings: validation.warnings,
+        includeDraft: true
+      });
+    },
+
+    finish_scenario() {
+      const validation = validateScenarioDraft(draft, knownWords);
+      draft.validation = validation;
+      if (!validation.ok) {
+        return {
+          ok: false,
+          field: "validation",
+          label: "Финал отклонён проверкой",
+          eventType: "validation_failed",
+          validation,
+          errors: validation.errors,
+          warnings: validation.warnings,
+          includeDraft: true
+        };
+      }
+      return {
+        ok: true,
+        field: "scenario",
+        label: "Сценарий готов",
+        eventType: "scenario_finished",
+        validation,
+        scenario: finalizeScenarioDraft(draft, knownWords),
+        includeDraft: true
+      };
+    }
+  };
+}
+
+function executeScenarioAgentTool(tools, toolCall) {
+  const tool = tools[toolCall.name];
+  if (!tool) {
+    return toolError([
+      scenarioIssue({
+        code: "unknown_tool",
+        path: "tool",
+        message: `Инструмент ${toolCall.name} не поддерживается.`,
+        suggestion: "Используй только объявленные server tools.",
+        severity: "error"
+      })
+    ]);
+  }
+  try {
+    return tool(toolCall.arguments || {});
+  } catch (error) {
+    return toolError([
+      scenarioIssue({
+        code: "tool_execution_failed",
+        path: toolCall.name,
+        message: error instanceof Error ? error.message : "Инструмент завершился ошибкой.",
+        suggestion: "Исправь аргументы tool call.",
+        severity: "error"
+      })
+    ]);
+  }
+}
+
+function validateScenarioDraft(draft, knownWords, context = {}) {
+  const errors = [];
+  const warnings = [];
+  const missingFields = [];
+  const topicFamily = context.topicFamily || draft.topicFamily || "";
+  const vocabulary = buildKnownGreekVocabulary(knownWords);
+  const knownWordKeys = new Set(
+    normalizeKnownWords(knownWords).map((word) => normalizeGreekWord(word.greek))
+  );
+
+  for (const field of scenarioRequiredFields) {
+    if (field === "conversationPlan") {
+      if (!Array.isArray(draft.conversationPlan) || !draft.conversationPlan.length) {
+        missingFields.push(field);
+        errors.push(requiredIssue(field));
+      }
+      continue;
+    }
+    if (field === "targetWords") {
+      if (!Array.isArray(draft.targetWords) || !draft.targetWords.length) {
+        missingFields.push(field);
+        errors.push(requiredIssue(field));
+      }
+      continue;
+    }
+    if (!cleanFieldText(draft[field])) {
+      missingFields.push(field);
+      errors.push(requiredIssue(field));
+    }
   }
 
+  if (draft.characterGender && !["женский", "мужской"].includes(draft.characterGender)) {
+    errors.push(enumIssue("characterGender", "женский | мужской"));
+  }
+  if (draft.difficulty && !["easy", "medium"].includes(draft.difficulty)) {
+    errors.push(enumIssue("difficulty", "easy | medium"));
+  }
+  if (draft.topicTitle && !topicTitleMatchesFamily(draft.topicTitle, topicFamily)) {
+    errors.push(
+      scenarioIssue({
+        code: "topic_family_mismatch",
+        path: "topicTitle",
+        message: `topicTitle должен начинаться с выбранной topic family: ${topicFamily}`,
+        suggestion: "Перепиши topicTitle с точным префиксом выбранной topic family.",
+        severity: "error"
+      })
+    );
+  }
+
+  const plan = Array.isArray(draft.conversationPlan) ? draft.conversationPlan : [];
+  if (plan.length && (plan.length < 4 || plan.length > 7)) {
+    errors.push(
+      scenarioIssue({
+        code: "invalid_plan_length",
+        path: "conversationPlan",
+        message: "conversationPlan должен содержать от 4 до 7 шагов.",
+        suggestion: "Собери план из 4-7 последовательных шагов.",
+        severity: "error"
+      })
+    );
+  }
+
+  for (const [index, step] of plan.entries()) {
+    for (const field of scenarioPlanStepRequiredFields) {
+      if (!cleanFieldText(step?.[field])) {
+        errors.push(requiredIssue(`conversationPlan[${index}].${field}`));
+      }
+    }
+
+    const questionPath = `conversationPlan[${index}].assistantQuestionGreek`;
+    const question = cleanFieldText(step?.assistantQuestionGreek);
+    if (question) {
+      errors.push(...validateGreekLine(question, questionPath, vocabulary));
+      const tokenCount = getNormalizedGreekTokens(question).length;
+      if (tokenCount > 12) {
+        errors.push(
+          scenarioIssue({
+            code: "greek_question_too_long",
+            path: questionPath,
+            message: `Вопрос слишком длинный: ${tokenCount} греческих токенов.`,
+            suggestion: "Сократи вопрос до 12 греческих токенов или меньше.",
+            severity: "error"
+          })
+        );
+      }
+    }
+
+    const completionSignal = cleanFieldText(step?.completionSignal);
+    if (completionSignal && completionSignal.length < 8) {
+      errors.push(
+        scenarioIssue({
+          code: "weak_completion_signal",
+          path: `conversationPlan[${index}].completionSignal`,
+          message: "completionSignal слишком короткий и не задаёт понятный переход.",
+          suggestion: "Опиши, какое действие ученика закрывает шаг.",
+          severity: "error"
+        })
+      );
+    }
+  }
+
+  if (draft.starterGreek) {
+    errors.push(...validateGreekLine(draft.starterGreek, "starterGreek", vocabulary));
+  }
+  if (draft.starterGreek && plan[0]?.assistantQuestionGreek) {
+    const starter = cleanFieldText(draft.starterGreek);
+    const firstQuestion = cleanFieldText(plan[0].assistantQuestionGreek);
+    if (starter !== firstQuestion) {
+      errors.push(
+        scenarioIssue({
+          code: "starter_plan_mismatch",
+          path: "starterGreek",
+          message: "starterGreek должен точно совпадать с conversationPlan[0].assistantQuestionGreek.",
+          suggestion: "Исправь starterGreek или первый шаг плана одним и тем же значением.",
+          severity: "error"
+        })
+      );
+    }
+  }
+
+  for (let index = 1; index < plan.length; index += 1) {
+    const previous = normalizeComparableText(plan[index - 1]?.assistantQuestionGreek);
+    const current = normalizeComparableText(plan[index]?.assistantQuestionGreek);
+    if (previous && current && previous === current) {
+      errors.push(
+        scenarioIssue({
+          code: "repeated_adjacent_question",
+          path: `conversationPlan[${index}].assistantQuestionGreek`,
+          message: "Два соседних вопроса плана одинаковые.",
+          suggestion: "Замени текущий вопрос на следующий логичный шаг.",
+          severity: "error"
+        })
+      );
+    }
+  }
+
+  const taskVariants = new Set(
+    plan.map((step) => normalizeComparableText(step?.learnerTask)).filter(Boolean)
+  );
+  if (plan.length > 1 && taskVariants.size <= 1) {
+    errors.push(
+      scenarioIssue({
+        code: "identical_learner_tasks",
+        path: "conversationPlan",
+        message: "learnerTask не должен быть одинаковым на всех шагах.",
+        suggestion: "Сделай задачи ученика последовательными: начать, уточнить, подтвердить, завершить.",
+        severity: "error"
+      })
+    );
+  }
+
+  const targetWords = Array.isArray(draft.targetWords)
+    ? draft.targetWords.map(cleanFieldText).filter(Boolean)
+    : [];
+  if (targetWords.length && (targetWords.length < 8 || targetWords.length > 18)) {
+    errors.push(
+      scenarioIssue({
+        code: "invalid_target_words_length",
+        path: "targetWords",
+        message: "targetWords должен содержать от 8 до 18 слов.",
+        suggestion: "Выбери 8-18 слов из активного словаря без дублей.",
+        severity: "error"
+      })
+    );
+  }
+  const seenTargetWords = new Set();
+  for (const [index, word] of targetWords.entries()) {
+    const key = normalizeGreekWord(word);
+    if (!key || !knownWordKeys.has(key)) {
+      errors.push(
+        scenarioIssue({
+          code: "target_word_not_in_dictionary",
+          path: `targetWords[${index}]`,
+          message: `Целевое слово отсутствует в активном словаре: ${word}`,
+          suggestion: "Замени слово на точную форму из active dictionary.",
+          severity: "error"
+        })
+      );
+    }
+    if (key && seenTargetWords.has(key)) {
+      errors.push(
+        scenarioIssue({
+          code: "duplicate_target_word",
+          path: `targetWords[${index}]`,
+          message: `Целевое слово повторяется: ${word}`,
+          suggestion: "Удали дубль из targetWords.",
+          severity: "error"
+        })
+      );
+    }
+    seenTargetWords.add(key);
+  }
+
+  errors.push(...validateForbiddenInstructions(draft));
+  errors.push(...validateMissionOwnership(draft));
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    missingFields
+  };
+}
+
+function validateGreekLine(text, path, vocabulary) {
+  const errors = [];
+  const value = cleanFieldText(text);
+  const tokenCount = getNormalizedGreekTokens(value).length;
+  if (!tokenCount) {
+    errors.push(
+      scenarioIssue({
+        code: "empty_greek_question",
+        path,
+        message: "Греческое поле не содержит греческих токенов.",
+        suggestion: "Используй короткую фразу из active dictionary.",
+        severity: "error"
+      })
+    );
+  }
+  if (/[A-Za-z\u0400-\u04ff]/u.test(value)) {
+    errors.push(
+      scenarioIssue({
+        code: "non_greek_letters_in_greek_field",
+        path,
+        message: "В греческом поле есть кириллица или латиница.",
+        suggestion: "Оставь только греческие слова и нейтральную пунктуацию.",
+        severity: "error"
+      })
+    );
+  }
+  const unknown = getUnknownGreekWords(value, vocabulary);
+  if (unknown.length) {
+    errors.push(
+      scenarioIssue({
+        code: "unknown_greek_word",
+        path,
+        message: `В вопросе есть слова вне активного словаря: ${unknown.join(", ")}`,
+        suggestion: "Замени вопрос словами из active dictionary.",
+        severity: "error"
+      })
+    );
+  }
+  return errors;
+}
+
+function validateForbiddenInstructions(draft) {
+  const errors = [];
+  const fields = [
+    ["topicTitle", draft.topicTitle],
+    ["topicBrief", draft.topicBrief],
+    ["characterName", draft.characterName],
+    ["characterRole", draft.characterRole],
+    ["characterPersonality", draft.characterPersonality],
+    ["learnerMission", draft.learnerMission]
+  ];
+  for (const [index, step] of (Array.isArray(draft.conversationPlan)
+    ? draft.conversationPlan
+    : []
+  ).entries()) {
+    fields.push([`conversationPlan[${index}].assistantMove`, step?.assistantMove]);
+    fields.push([`conversationPlan[${index}].learnerTask`, step?.learnerTask]);
+    fields.push([`conversationPlan[${index}].completionSignal`, step?.completionSignal]);
+  }
+
+  for (const [path, value] of fields) {
+    const text = cleanFieldText(value);
+    if (!text) continue;
+    for (const forbidden of scenarioRussianInstructionPatterns) {
+      if (!forbidden.pattern.test(text)) continue;
+      errors.push(
+        scenarioIssue({
+          code: `forbidden_instruction_in_${pathToCode(path)}_${forbidden.code}`,
+          path,
+          message: "Поле содержит prompt-инструкцию или правило поведения вместо сценарного текста.",
+          suggestion: "Удали инструкцию и оставь только описание ситуации, роли или задачи.",
+          severity: "error"
+        })
+      );
+    }
+  }
+
+  return errors;
+}
+
+function validateMissionOwnership(draft) {
+  const topicText = `${draft.topicFamily || ""} ${draft.topicTitle || ""}`;
+  if (!scenarioServiceTopicPattern.test(topicText)) return [];
+
+  const errors = [];
+  const fields = [
+    ["topicBrief", draft.topicBrief],
+    ["learnerMission", draft.learnerMission],
+    ["characterPersonality", draft.characterPersonality]
+  ];
+  for (const [index, step] of (Array.isArray(draft.conversationPlan)
+    ? draft.conversationPlan
+    : []
+  ).entries()) {
+    fields.push([`conversationPlan[${index}].assistantMove`, step?.assistantMove]);
+    fields.push([`conversationPlan[${index}].learnerTask`, step?.learnerTask]);
+  }
+
+  for (const [path, value] of fields) {
+    const text = cleanFieldText(value);
+    if (!text) continue;
+    if (!scenarioAssistantMissionLeakPatterns.some((pattern) => pattern.test(text))) continue;
+    errors.push(
+      scenarioIssue({
+        code: "assistant_takes_learner_mission",
+        path,
+        message: "Сценарий выглядит так, будто собеседник выполняет миссию за ученика.",
+        suggestion: "Перепиши поле так, чтобы ученик сам просил, покупал, уточнял или заказывал.",
+        severity: "error"
+      })
+    );
+  }
+
+  return errors;
+}
+
+function validatePlanShape(steps, basePath) {
+  const errors = [];
+  if (!Array.isArray(steps) || !steps.length) {
+    return [requiredIssue(basePath)];
+  }
+  for (const [index, step] of steps.entries()) {
+    if (!step || typeof step !== "object") {
+      errors.push(requiredIssue(`${basePath}[${index}]`));
+      continue;
+    }
+    for (const field of scenarioPlanStepRequiredFields) {
+      if (!cleanFieldText(step[field])) {
+        errors.push(requiredIssue(`${basePath}[${index}].${field}`));
+      }
+    }
+  }
+  return errors;
+}
+
+function finalizeScenarioDraft(draft, knownWords) {
+  const knownByKey = new Map(
+    normalizeKnownWords(knownWords).map((word) => [normalizeGreekWord(word.greek), word.greek])
+  );
+  const scenario = {
+    topicTitle: cleanFieldText(draft.topicTitle),
+    topicBrief: cleanFieldText(draft.topicBrief),
+    characterName: cleanFieldText(draft.characterName),
+    characterRole: cleanFieldText(draft.characterRole),
+    characterGender: cleanFieldText(draft.characterGender),
+    characterPersonality: cleanFieldText(draft.characterPersonality),
+    learnerMission: cleanFieldText(draft.learnerMission),
+    starterGreek: cleanFieldText(draft.starterGreek),
+    conversationPlan: draft.conversationPlan.map(normalizePlanStep),
+    targetWords: draft.targetWords.map((word) => {
+      const key = normalizeGreekWord(word);
+      return knownByKey.get(key) || cleanFieldText(word);
+    }),
+    difficulty: cleanFieldText(draft.difficulty)
+  };
+  scenario.characterVoice = selectRealtimeVoice(scenario);
   return scenario;
+}
+
+function publicDraftState(draft, knownWords = []) {
+  const validation = Array.isArray(draft.validation?.missingFields)
+    ? draft.validation
+    : validateScenarioDraft(draft, knownWords);
+  return {
+    runId: draft.runId,
+    attempt: draft.attempt,
+    seed: draft.seed,
+    topicFamily: draft.topicFamily,
+    knownWordsSnapshotHash: draft.knownWordsSnapshotHash,
+    topicTitle: draft.topicTitle,
+    topicBrief: draft.topicBrief,
+    characterName: draft.characterName,
+    characterRole: draft.characterRole,
+    characterGender: draft.characterGender,
+    characterPersonality: draft.characterPersonality,
+    learnerMission: draft.learnerMission,
+    starterGreek: draft.starterGreek,
+    conversationPlan: draft.conversationPlan,
+    targetWords: draft.targetWords,
+    difficulty: draft.difficulty,
+    validation,
+    missingFields: validation.missingFields || []
+  };
+}
+
+function normalizePlanStep(step) {
+  return {
+    assistantMove: cleanFieldText(step?.assistantMove),
+    assistantQuestionGreek: cleanFieldText(step?.assistantQuestionGreek),
+    learnerTask: cleanFieldText(step?.learnerTask),
+    completionSignal: cleanFieldText(step?.completionSignal)
+  };
+}
+
+function toolOk(result = {}) {
+  return {
+    ok: true,
+    eventType: "field_updated",
+    ...result
+  };
+}
+
+function toolError(errors) {
+  return {
+    ok: false,
+    eventType: "tool_error",
+    label: "Инструмент отклонил данные",
+    errors,
+    error: errors[0] || null,
+    includeDraft: true
+  };
+}
+
+function formatToolResultLabel(toolName, result) {
+  if (!result.ok) return `Ошибка инструмента ${toolName}`;
+  return `Выполнен инструмент ${toolName}`;
+}
+
+function scenarioIssue({ code, path, message, suggestion, severity }) {
+  return {
+    code,
+    path,
+    message,
+    suggestion,
+    severity
+  };
+}
+
+function requiredIssue(path) {
+  return scenarioIssue({
+    code: "required_field_missing",
+    path,
+    message: `Поле ${path} должно быть заполнено.`,
+    suggestion: "Заполни поле через соответствующий tool.",
+    severity: "error"
+  });
+}
+
+function enumIssue(path, expected) {
+  return scenarioIssue({
+    code: "invalid_enum_value",
+    path,
+    message: `Поле ${path} должно быть строго: ${expected}.`,
+    suggestion: "Передай одно из разрешённых значений без локальной нормализации.",
+    severity: "error"
+  });
+}
+
+function topicTitleMatchesFamily(topicTitle, topicFamily) {
+  const title = cleanFieldText(topicTitle);
+  const family = cleanFieldText(topicFamily);
+  return Boolean(family && (title === family || title.startsWith(`${family}:`)));
+}
+
+function cleanFieldText(value) {
+  return String(value || "").replace(/\s+/g, " ").trim();
+}
+
+function normalizeComparableText(value) {
+  return cleanFieldText(value)
+    .toLocaleLowerCase("ru-RU")
+    .replace(/[.,!?;:"'«»()]+/g, "")
+    .trim();
+}
+
+function pathToCode(path) {
+  return String(path || "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/\W+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .toLowerCase();
+}
+
+function hashKnownWordsSnapshot(knownWords) {
+  return hashStable(
+    normalizeKnownWords(knownWords).map((word) => ({
+      greek: word.greek,
+      russian: word.russian,
+      tag: word.tag
+    }))
+  );
+}
+
+function hashScenarioDraft(draft) {
+  return hashStable({
+    topicTitle: draft.topicTitle,
+    topicBrief: draft.topicBrief,
+    characterName: draft.characterName,
+    characterRole: draft.characterRole,
+    characterGender: draft.characterGender,
+    characterPersonality: draft.characterPersonality,
+    learnerMission: draft.learnerMission,
+    starterGreek: draft.starterGreek,
+    conversationPlan: draft.conversationPlan,
+    targetWords: draft.targetWords,
+    difficulty: draft.difficulty
+  });
+}
+
+function hashValidationErrors(errors) {
+  return hashStable(
+    (Array.isArray(errors) ? errors : []).map((error) => ({
+      code: error.code,
+      path: error.path,
+      message: error.message
+    }))
+  );
+}
+
+function hashStable(value) {
+  return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function formatScenarioFailureMessage({ reason, errors }) {
+  const firstError = Array.isArray(errors) && errors.length ? errors[0] : null;
+  const suffix = firstError ? ` ${firstError.path}: ${firstError.message}` : "";
+  return `Не удалось создать сценарий после нескольких попыток. Причина: ${reason}.${suffix}`;
 }
 
 function selectRealtimeVoice(scenario) {
@@ -1368,6 +2754,11 @@ function cleanupScenarioStore() {
   }
 }
 
+function getScenarioStoreSize() {
+  cleanupScenarioStore();
+  return scenarioStore.size;
+}
+
 function formatRecentScenarioSummaries(limit = 8) {
   const lessons = [...scenarioStore.values()].slice(-limit);
   if (!lessons.length) return "(none)";
@@ -1673,6 +3064,12 @@ function parsePositiveInteger(value, fallback) {
   return number;
 }
 
+function parseNonNegativeInteger(value, fallback) {
+  const number = Number.parseInt(value, 10);
+  if (!Number.isFinite(number) || number < 0) return fallback;
+  return number;
+}
+
 export {
   HttpError,
   server,
@@ -1681,8 +3078,12 @@ export {
   buildRealtimeInstructions,
   buildSafeStarter,
   cleanScenarioBrief,
+  createEmptyScenarioDraft,
+  createScenarioAgentToolExecutor,
   enforceSameOriginRequest,
+  generateScenarioWithAgent,
   getUnknownGreekWords,
+  getScenarioStoreSize,
   incrementSpokenWordCounts,
   mergeDictionaryWords,
   normalizeCharacterGender,
@@ -1694,6 +3095,7 @@ export {
   readDictionary,
   resolvePublicPath,
   selectRealtimeVoice,
+  validateScenarioDraft,
   withOptionalReasoning,
   writeDictionary
 };

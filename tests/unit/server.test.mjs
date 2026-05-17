@@ -184,6 +184,77 @@ describe("сценарии и промпты", () => {
     assert.equal(app.selectRealtimeVoice({ characterGender: "female" }), "marin");
   });
 
+  test("finish_scenario отклоняет draft с неизвестными греческими словами", async () => {
+    const knownWords = await app.readDictionary();
+    const draft = makeValidScenarioDraft(knownWords);
+    draft.conversationPlan[1].assistantQuestionGreek = "άγνωστο;";
+
+    const tools = app.createScenarioAgentToolExecutor({ draft, knownWords });
+    const result = tools.finish_scenario();
+
+    assert.equal(result.ok, false);
+    assert.equal(result.errors[0].code, "unknown_greek_word");
+    assert.equal(result.errors[0].path, "conversationPlan[1].assistantQuestionGreek");
+  });
+
+  test("starterGreek и первый вопрос плана должны совпадать", async () => {
+    const knownWords = await app.readDictionary();
+    const draft = makeValidScenarioDraft(knownWords);
+    draft.starterGreek = "καλημέρα;";
+
+    const validation = app.validateScenarioDraft(draft, knownWords);
+
+    assert.equal(validation.ok, false);
+    assert.ok(validation.errors.some((error) => error.code === "starter_plan_mismatch"));
+  });
+
+  test("targetWords меньше 8 блокируют финал", async () => {
+    const knownWords = await app.readDictionary();
+    const draft = makeValidScenarioDraft(knownWords);
+    draft.targetWords = ["γεια", "σου", "τσάι"];
+
+    const tools = app.createScenarioAgentToolExecutor({ draft, knownWords });
+    const result = tools.finish_scenario();
+
+    assert.equal(result.ok, false);
+    assert.ok(result.errors.some((error) => error.code === "invalid_target_words_length"));
+  });
+
+  test("prompt-инструкции в русских полях становятся blocking error", async () => {
+    const knownWords = await app.readDictionary();
+    const draft = makeValidScenarioDraft(knownWords);
+    draft.topicBrief = "Сцена в кофейне. Собеседник говорит по-русски.";
+
+    const validation = app.validateScenarioDraft(draft, knownWords);
+
+    assert.equal(validation.ok, false);
+    assert.ok(
+      validation.errors.some((error) =>
+        error.code.startsWith("forbidden_instruction_in_topic_brief")
+      )
+    );
+  });
+
+  test("agent generation делает restart при повторяющихся validation errors", async () => {
+    const knownWords = await app.readDictionary();
+    const events = [];
+
+    await assert.rejects(
+      app.generateScenarioWithAgent(knownWords, (event) => events.push(event), {
+        maxRestarts: 1,
+        maxFixCycles: 2,
+        maxToolCalls: 20,
+        transportRetries: 0,
+        topicFamily: "Заказ в кофейне",
+        callAgent: async ({ draft }) => makeRepeatingInvalidToolCalls(draft.topicFamily)
+      }),
+      /Не удалось создать сценарий/
+    );
+
+    assert.ok(events.some((event) => event.type === "restart_started"));
+    assert.ok(events.some((event) => event.reason === "repeated_validation_errors"));
+  });
+
   test("withOptionalReasoning выключает reasoning только явными отключающими значениями", () => {
     assert.deepEqual(app.withOptionalReasoning({ model: "x" }, "off"), { model: "x" });
     assert.deepEqual(app.withOptionalReasoning({ model: "x" }, "low"), {
@@ -322,4 +393,93 @@ async function postRaw(pathname, payload) {
     status: response.status,
     body: await response.json()
   };
+}
+
+function makeValidScenarioDraft(knownWords, topicFamily = "Заказ в кофейне") {
+  const draft = app.createEmptyScenarioDraft({
+    runId: "unit-run",
+    attempt: 1,
+    seed: "unit-seed",
+    topicFamily,
+    knownWords
+  });
+  Object.assign(draft, {
+    topicTitle: `${topicFamily}: чай у стойки`,
+    topicBrief: "Утро в маленькой кофейне, нужно заказать чай.",
+    characterName: "Мария",
+    characterRole: "бариста",
+    characterGender: "женский",
+    characterPersonality: "спокойная и внимательная",
+    learnerMission: "Поздороваться, попросить чай и уточнить количество.",
+    starterGreek: "γεια σου;",
+    conversationPlan: [
+      {
+        assistantMove: "Поздороваться и открыть заказ.",
+        assistantQuestionGreek: "γεια σου;",
+        learnerTask: "Поздороваться.",
+        completionSignal: "Ученик поздоровался."
+      },
+      {
+        assistantMove: "Уточнить напиток.",
+        assistantQuestionGreek: "τσάι;",
+        learnerTask: "Попросить чай.",
+        completionSignal: "Ученик попросил чай."
+      },
+      {
+        assistantMove: "Уточнить количество.",
+        assistantQuestionGreek: "ένα;",
+        learnerTask: "Назвать количество.",
+        completionSignal: "Ученик назвал количество."
+      },
+      {
+        assistantMove: "Закрыть заказ.",
+        assistantQuestionGreek: "ευχαριστώ;",
+        learnerTask: "Поблагодарить.",
+        completionSignal: "Ученик поблагодарил."
+      }
+    ],
+    targetWords: ["γεια", "σου", "σας", "καλημέρα", "ευχαριστώ", "ναι", "όχι", "τσάι"],
+    difficulty: "easy"
+  });
+  return draft;
+}
+
+function makeRepeatingInvalidToolCalls(topicFamily) {
+  const valid = makeValidScenarioDraft(
+    [
+      { greek: "γεια" },
+      { greek: "σου" },
+      { greek: "σας" },
+      { greek: "καλημέρα" },
+      { greek: "ευχαριστώ" },
+      { greek: "ναι" },
+      { greek: "όχι" },
+      { greek: "τσάι" },
+      { greek: "ένα" }
+    ],
+    topicFamily
+  );
+  return [
+    {
+      name: "set_topic",
+      arguments: {
+        topicTitle: valid.topicTitle,
+        topicBrief: valid.topicBrief,
+        difficulty: valid.difficulty
+      }
+    },
+    {
+      name: "set_character",
+      arguments: {
+        characterName: valid.characterName,
+        characterRole: valid.characterRole,
+        characterGender: valid.characterGender,
+        characterPersonality: valid.characterPersonality
+      }
+    },
+    { name: "set_learner_mission", arguments: { learnerMission: valid.learnerMission } },
+    { name: "set_starter_greek", arguments: { starterGreek: valid.starterGreek } },
+    { name: "set_conversation_plan", arguments: { steps: valid.conversationPlan } },
+    { name: "set_target_words", arguments: { targetWords: ["γεια", "σου", "τσάι"] } }
+  ];
 }

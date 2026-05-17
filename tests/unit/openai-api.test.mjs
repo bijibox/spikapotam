@@ -17,6 +17,8 @@ let appBaseUrl;
 let mockOpenAiServer;
 let mockOpenAiBaseUrl;
 let realtimeRequestCount = 0;
+let directScenarioRequestCount = 0;
+let scenarioAgentMode = "valid";
 
 before(async () => {
   mockOpenAiServer = createMockOpenAiServer();
@@ -30,6 +32,10 @@ before(async () => {
   process.env.PORT = "0";
   process.env.OPENAI_FETCH_TIMEOUT_MS = "2000";
   process.env.REALTIME_FETCH_TIMEOUT_MS = "2000";
+  process.env.SCENARIO_AGENT_MAX_RESTARTS = "1";
+  process.env.SCENARIO_AGENT_MAX_FIX_CYCLES = "2";
+  process.env.SCENARIO_AGENT_MAX_TOOL_CALLS = "20";
+  process.env.SCENARIO_AGENT_TRANSPORT_RETRIES = "0";
 
   await fs.copyFile(fixturePath, dictionaryPath);
   app = await import(`../../server.mjs?openai=${Date.now()}`);
@@ -39,6 +45,8 @@ before(async () => {
 
 beforeEach(async () => {
   realtimeRequestCount = 0;
+  directScenarioRequestCount = 0;
+  scenarioAgentMode = "valid";
   await fs.copyFile(fixturePath, dictionaryPath);
 });
 
@@ -64,11 +72,13 @@ describe("OpenAI-backed API", () => {
     assert.equal(scenarioResponse.scenario.characterVoice, "marin");
     assert.equal(scenarioResponse.scenario.starterGreek, "γεια σου;");
     assert.equal(scenarioResponse.scenario.conversationPlan[0].assistantQuestionGreek, "γεια σου;");
-    assert.equal(scenarioResponse.scenario.topicBrief, "Сцена в кофейне.");
+    assert.match(scenarioResponse.scenario.topicTitle, /: чай у стойки$/);
+    assert.equal(scenarioResponse.scenario.topicBrief, "Утро в маленькой кофейне, нужно заказать чай.");
     assert.deepEqual(
       scenarioResponse.scenario.targetWords.slice(0, 4),
-      ["γεια", "σου", "σας", "καλημέρα"]
+      ["γεια", "σου", "τσάι", "ένα"]
     );
+    assert.equal(directScenarioRequestCount, 0);
 
     const progressResponse = await postJson("/api/scenario/progress", {
       scenarioId: scenarioResponse.id,
@@ -160,6 +170,25 @@ describe("OpenAI-backed API", () => {
     assert.equal(response.status, 400);
     assert.match(response.body.error, /минимум 20/);
   });
+
+  test("невалидный agent draft не сохраняется в scenarioStore", async () => {
+    const beforeSize = app.getScenarioStoreSize();
+    scenarioAgentMode = "invalid";
+
+    const originalConsoleError = console.error;
+    console.error = () => {};
+    let response;
+    try {
+      response = await postRaw("/api/scenario", {});
+    } finally {
+      console.error = originalConsoleError;
+    }
+
+    assert.equal(response.status, 502);
+    assert.match(response.body.error, /Не удалось создать сценарий/);
+    assert.equal(app.getScenarioStoreSize(), beforeSize);
+    assert.equal(directScenarioRequestCount, 0);
+  });
 });
 
 function createMockOpenAiServer() {
@@ -190,8 +219,15 @@ function createMockOpenAiServer() {
     }
 
     const schemaName = body?.text?.format?.name || "";
+    if (Array.isArray(body.tools) && body.tools.some((tool) => tool.name === "set_topic")) {
+      sendJson(res, 200, {
+        output: mockScenarioAgentOutput(body, scenarioAgentMode)
+      });
+      return;
+    }
     if (schemaName === "greek_lesson_scenario") {
-      sendJson(res, 200, { output_text: JSON.stringify(mockScenario()) });
+      directScenarioRequestCount += 1;
+      sendJson(res, 500, { error: "direct scenario generation is disabled in tests" });
       return;
     }
     if (schemaName === "greek_lesson_progress") {
@@ -231,15 +267,65 @@ function createMockOpenAiServer() {
 }
 
 function mockScenario() {
+  return makeMockScenario("Заказ в кофейне");
+}
+
+function mockScenarioAgentOutput(body, mode) {
+  const userText = body.input?.findLast?.((item) => item.role === "user")?.content || "";
+  const topicFamily =
+    String(userText).match(/Chosen topic family for this run: ([^\n]+)/)?.[1]?.trim() ||
+    "Заказ в кофейне";
+  const scenario = makeMockScenario(topicFamily);
+  if (mode === "invalid") {
+    scenario.targetWords = ["γεια", "σου", "τσάι"];
+  }
+
+  return [
+    toolCall("set_topic", {
+      topicTitle: scenario.topicTitle,
+      topicBrief: scenario.topicBrief,
+      difficulty: scenario.difficulty
+    }),
+    toolCall("set_character", {
+      characterName: scenario.characterName,
+      characterRole: scenario.characterRole,
+      characterGender: scenario.characterGender,
+      characterPersonality: scenario.characterPersonality
+    }),
+    toolCall("set_learner_mission", {
+      learnerMission: scenario.learnerMission
+    }),
+    toolCall("set_starter_greek", {
+      starterGreek: scenario.starterGreek
+    }),
+    toolCall("set_conversation_plan", {
+      steps: scenario.conversationPlan
+    }),
+    toolCall("set_target_words", {
+      targetWords: scenario.targetWords
+    })
+  ];
+}
+
+function toolCall(name, args) {
   return {
-    topicTitle: "Заказ в кофейне: утренний чай",
-    topicBrief: "Сцена в кофейне. Собеседник говорит на русском.",
+    type: "function_call",
+    call_id: `call_${name}`,
+    name,
+    arguments: JSON.stringify(args)
+  };
+}
+
+function makeMockScenario(topicFamily) {
+  return {
+    topicTitle: `${topicFamily}: чай у стойки`,
+    topicBrief: "Утро в маленькой кофейне, нужно заказать чай.",
     characterName: "Мария",
     characterRole: "бариста",
-    characterGender: "female",
+    characterGender: "женский",
     characterPersonality: "спокойная",
-    learnerMission: "Заказать чай.",
-    starterGreek: "άγνωστο;",
+    learnerMission: "Поздороваться, попросить чай и уточнить количество.",
+    starterGreek: "γεια σου;",
     conversationPlan: [
       {
         assistantMove: "Поздороваться.",
@@ -266,7 +352,7 @@ function mockScenario() {
         completionSignal: "Ученик поблагодарил."
       }
     ],
-    targetWords: ["άγνωστο"],
+    targetWords: ["γεια", "σου", "τσάι", "ένα", "νερό", "καφέ", "ευχαριστώ", "παρακαλώ"],
     difficulty: "easy"
   };
 }

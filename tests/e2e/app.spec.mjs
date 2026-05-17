@@ -29,6 +29,10 @@ test.beforeAll(async () => {
   process.env.HOST = "127.0.0.1";
   process.env.PORT = "0";
   process.env.OPENAI_FETCH_TIMEOUT_MS = "2000";
+  process.env.SCENARIO_AGENT_MAX_RESTARTS = "1";
+  process.env.SCENARIO_AGENT_MAX_FIX_CYCLES = "2";
+  process.env.SCENARIO_AGENT_MAX_TOOL_CALLS = "20";
+  process.env.SCENARIO_AGENT_TRANSPORT_RETRIES = "0";
 
   await fs.copyFile(fixturePath, dictionaryPath);
   appModule = await import(`../../server.mjs?e2e=${Date.now()}`);
@@ -73,11 +77,12 @@ test("создает сценарий, показывает план и пере
 
   await page.getByRole("button", { name: "Создать сценарий" }).click();
 
-  await expect(page.locator("#topicTitle")).toHaveText("Заказ в кофейне: чай у стойки");
+  await expect(page.locator("#topicTitle")).toContainText("чай у стойки");
   await expect(page.locator("#characterName")).toHaveText("Мария");
   await expect(page.locator("#assistantTranscript")).toHaveText("γεια σου;");
   await expect(page.locator("#targetWordsList")).toContainText("τσάι");
   await expect(page.locator("#learnerChecklist li")).toHaveCount(4);
+  await expect(page.locator("#generationStatus")).toHaveText("Сценарий готов");
   await expect(page.getByText("Собеседник: Мария, бариста")).toBeVisible();
 
   const translateButton = page.locator("#translateAssistantButton");
@@ -112,11 +117,15 @@ function createMockOpenAiServer() {
 
     const body = await readJsonBody(req);
     const schemaName = body?.text?.format?.name || "";
+    if (Array.isArray(body.tools) && body.tools.some((tool) => tool.name === "set_topic")) {
+      sendJson(res, 200, {
+        output: mockScenarioAgentOutput(body)
+      });
+      return;
+    }
 
     if (schemaName === "greek_lesson_scenario") {
-      sendJson(res, 200, {
-        output_text: JSON.stringify(mockScenario())
-      });
+      sendJson(res, 500, { error: "direct scenario generation is disabled in tests" });
       return;
     }
 
@@ -156,8 +165,54 @@ function createMockOpenAiServer() {
 }
 
 function mockScenario() {
+  return makeMockScenario("Заказ в кофейне");
+}
+
+function mockScenarioAgentOutput(body) {
+  const userText = body.input?.findLast?.((item) => item.role === "user")?.content || "";
+  const topicFamily =
+    String(userText).match(/Chosen topic family for this run: ([^\n]+)/)?.[1]?.trim() ||
+    "Заказ в кофейне";
+  const scenario = makeMockScenario(topicFamily);
+  return [
+    toolCall("set_topic", {
+      topicTitle: scenario.topicTitle,
+      topicBrief: scenario.topicBrief,
+      difficulty: scenario.difficulty
+    }),
+    toolCall("set_character", {
+      characterName: scenario.characterName,
+      characterRole: scenario.characterRole,
+      characterGender: scenario.characterGender,
+      characterPersonality: scenario.characterPersonality
+    }),
+    toolCall("set_learner_mission", {
+      learnerMission: scenario.learnerMission
+    }),
+    toolCall("set_starter_greek", {
+      starterGreek: scenario.starterGreek
+    }),
+    toolCall("set_conversation_plan", {
+      steps: scenario.conversationPlan
+    }),
+    toolCall("set_target_words", {
+      targetWords: scenario.targetWords
+    })
+  ];
+}
+
+function toolCall(name, args) {
   return {
-    topicTitle: "Заказ в кофейне: чай у стойки",
+    type: "function_call",
+    call_id: `call_${name}`,
+    name,
+    arguments: JSON.stringify(args)
+  };
+}
+
+function makeMockScenario(topicFamily) {
+  return {
+    topicTitle: `${topicFamily}: чай у стойки`,
     topicBrief: "Утро в маленькой кофейне, нужно заказать чай.",
     characterName: "Мария",
     characterRole: "бариста",

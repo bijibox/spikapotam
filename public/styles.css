@@ -153,6 +153,102 @@ textarea:focus-visible {
   line-height: 1.15;
 }
 
+.generation-panel {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 16px;
+  border: 1px solid #c7d7fe;
+  border-radius: 8px;
+  background: #f7faff;
+  padding: 14px 16px;
+}
+
+.generation-panel[hidden] {
+  display: none;
+}
+
+.generation-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.generation-head strong {
+  font-size: 15px;
+  line-height: 1.3;
+}
+
+.generation-head span {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 720;
+}
+
+.generation-steps {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.generation-steps li {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--muted);
+  padding: 7px 8px;
+  font-size: 12px;
+  font-weight: 720;
+  line-height: 1.25;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.generation-steps .generation-step--active {
+  border-color: #9bb5f5;
+  background: #edf4ff;
+  color: var(--accent-strong);
+}
+
+.generation-steps .generation-step--done {
+  border-color: #b9e5d1;
+  background: #edf8f2;
+  color: var(--success);
+}
+
+.generation-steps .generation-step--error {
+  border-color: #f5c2bd;
+  background: #fff1f0;
+  color: var(--danger);
+}
+
+.generation-errors {
+  display: grid;
+  gap: 6px;
+  border-top: 1px solid #dce6ff;
+  padding-top: 10px;
+}
+
+.generation-errors[hidden] {
+  display: none;
+}
+
+.generation-errors p {
+  margin: 0;
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.generation-errors strong {
+  color: var(--ink);
+}
+
 .primary-button,
 .ghost-button,
 .mini-button {
@@ -277,6 +373,12 @@ textarea:focus-visible {
   font-weight: 520;
 }
 
+.target-words-list .draft-badge {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #8a5a12;
+}
+
 .learner-checklist {
   display: grid;
   gap: 8px;
@@ -348,6 +450,16 @@ textarea:focus-visible {
   min-height: 0;
   color: var(--muted);
   font-size: 14px;
+}
+
+.learner-checklist .generation-plan-note {
+  display: block;
+  min-height: 0;
+  border-left-color: #f2c94c;
+  background: #fffbeb;
+  color: #8a5a12;
+  font-size: 13px;
+  font-weight: 700;
 }
 
 .field-label {
@@ -764,7 +876,8 @@ textarea:focus-visible {
   .voice-stage,
   .transcript-panel,
   .scenario-grid,
-  .word-form {
+  .word-form,
+  .generation-steps {
     grid-template-columns: 1fr;
   }
 

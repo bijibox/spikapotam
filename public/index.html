@@ -24,6 +24,24 @@
           <button id="newConversationButton" class="primary-button" type="button">Создать сценарий</button>
         </div>
 
+        <div id="scenarioGenerationPanel" class="generation-panel" hidden aria-live="polite">
+          <div class="generation-head">
+            <strong id="generationStatus">Генерация сценария</strong>
+            <span id="generationAttempt">Попытка 1</span>
+          </div>
+
+          <ol id="generationSteps" class="generation-steps">
+            <li data-step="topic">Тема</li>
+            <li data-step="character">Собеседник</li>
+            <li data-step="mission">Задание</li>
+            <li data-step="plan">План</li>
+            <li data-step="targetWords">Целевые слова</li>
+            <li data-step="validation">Проверка</li>
+          </ol>
+
+          <div id="generationErrors" class="generation-errors" hidden></div>
+        </div>
+
         <div class="scenario-grid">
           <div class="scenario-block">
             <span class="field-label">Собеседник</span>
