@@ -21,6 +21,16 @@ npm run dev
 
 Откройте `http://localhost:5173`.
 
+## Тесты
+
+```bash
+npm run test:unit
+npm run test:e2e
+npm test
+```
+
+E2E-тесты запускают приложение с временным словарём и мок-сервером OpenAI, поэтому реальные API-вызовы не выполняются.
+
 ## Настройки
 
 ```bash

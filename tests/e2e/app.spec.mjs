@@ -1,0 +1,213 @@
+import fs from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { expect, test } from "@playwright/test";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "../..");
+const fixturePath = path.join(repoRoot, "tests", "fixtures", "dictionary.json");
+const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "spikapotam-e2e-"));
+const dictionaryPath = path.join(tempDir, "dictionary.json");
+
+let appModule;
+let appBaseUrl;
+let mockOpenAiServer;
+let mockOpenAiBaseUrl;
+
+test.describe.configure({ mode: "serial" });
+
+test.beforeAll(async () => {
+  mockOpenAiServer = createMockOpenAiServer();
+  await new Promise((resolve) => mockOpenAiServer.listen(0, "127.0.0.1", resolve));
+  mockOpenAiBaseUrl = `http://127.0.0.1:${mockOpenAiServer.address().port}`;
+
+  process.env.DICTIONARY_PATH = dictionaryPath;
+  process.env.OPENAI_API_KEY = "test-key";
+  process.env.OPENAI_BASE_URL = mockOpenAiBaseUrl;
+  process.env.HOST = "127.0.0.1";
+  process.env.PORT = "0";
+  process.env.OPENAI_FETCH_TIMEOUT_MS = "2000";
+
+  await fs.copyFile(fixturePath, dictionaryPath);
+  appModule = await import(`../../server.mjs?e2e=${Date.now()}`);
+  await new Promise((resolve) => appModule.server.listen(0, "127.0.0.1", resolve));
+  appBaseUrl = `http://127.0.0.1:${appModule.server.address().port}`;
+});
+
+test.beforeEach(async () => {
+  await fs.copyFile(fixturePath, dictionaryPath);
+});
+
+test.afterAll(async () => {
+  if (appModule?.server.listening) {
+    await new Promise((resolve, reject) =>
+      appModule.server.close((error) => (error ? reject(error) : resolve()))
+    );
+  }
+  if (mockOpenAiServer?.listening) {
+    await new Promise((resolve, reject) =>
+      mockOpenAiServer.close((error) => (error ? reject(error) : resolve()))
+    );
+  }
+  await fs.rm(tempDir, { recursive: true, force: true });
+});
+
+test("загружает словарь и фильтрует список слов", async ({ page }) => {
+  await page.goto(appBaseUrl);
+
+  await expect(page.getByRole("heading", { name: /Голосовая практика греческого/ })).toBeVisible();
+  await expect(page.locator("#voiceDetail")).toHaveText("Сервис готов");
+  await expect(page.locator("#wordCount")).toHaveText("20");
+  await expect(page.getByText("καλημέρα")).toBeVisible();
+
+  await page.getByPlaceholder("Поиск по словарю").fill("чай");
+
+  await expect(page.getByText("τσάι")).toBeVisible();
+  await expect(page.getByText("νερό")).toHaveCount(0);
+});
+
+test("создает сценарий, показывает план и перевод стартовой реплики", async ({ page }) => {
+  await page.goto(appBaseUrl);
+
+  await page.getByRole("button", { name: "Создать сценарий" }).click();
+
+  await expect(page.locator("#topicTitle")).toHaveText("Заказ в кофейне: чай у стойки");
+  await expect(page.locator("#characterName")).toHaveText("Мария");
+  await expect(page.locator("#assistantTranscript")).toHaveText("γεια σου;");
+  await expect(page.locator("#targetWordsList")).toContainText("τσάι");
+  await expect(page.locator("#learnerChecklist li")).toHaveCount(4);
+  await expect(page.getByText("Собеседник: Мария, бариста")).toBeVisible();
+
+  const translateButton = page.locator("#translateAssistantButton");
+  await expect(translateButton).toBeEnabled();
+  await translateButton.click();
+
+  await expect(page.locator("#assistantTranslation")).toHaveText("Привет.");
+});
+
+test("импортирует новое слово и удаляет его из активного словаря", async ({ page }) => {
+  await page.goto(appBaseUrl);
+
+  await page.getByPlaceholder("Вставьте греческие слова или фразы").fill("μήλο");
+  await page.getByRole("button", { name: "Добавить слова" }).click();
+
+  await expect(page.locator("#wordCount")).toHaveText("21");
+  await expect(page.locator("#wordsList").getByText("μήλο", { exact: true })).toBeVisible();
+  await expect(page.getByText("Добавлены слова: μήλο")).toBeVisible();
+
+  await page.getByRole("button", { name: "Удалить μήλο" }).click();
+
+  await expect(page.locator("#wordCount")).toHaveText("20");
+  await expect(page.locator("#wordsList").getByText("μήλο", { exact: true })).toHaveCount(0);
+});
+
+function createMockOpenAiServer() {
+  return http.createServer(async (req, res) => {
+    if (req.method !== "POST" || req.url !== "/responses") {
+      sendJson(res, 404, { error: "not found" });
+      return;
+    }
+
+    const body = await readJsonBody(req);
+    const schemaName = body?.text?.format?.name || "";
+
+    if (schemaName === "greek_lesson_scenario") {
+      sendJson(res, 200, {
+        output_text: JSON.stringify(mockScenario())
+      });
+      return;
+    }
+
+    if (schemaName === "greek_dictionary_import") {
+      sendJson(res, 200, {
+        output_text: JSON.stringify({
+          words: [{ greek: "μήλο", russian: "яблоко", tag: "еда" }]
+        })
+      });
+      return;
+    }
+
+    if (schemaName === "greek_lesson_progress") {
+      sendJson(res, 200, {
+        output_text: JSON.stringify({
+          completesCurrentStep: true,
+          answerType: "answers_current_step",
+          reason: "Ответ закрывает шаг."
+        })
+      });
+      return;
+    }
+
+    if (schemaName === "greek_assistant_help") {
+      sendJson(res, 200, {
+        output_text: JSON.stringify({
+          explanationRu: "Собеседник здоровается.",
+          replyRu: "Поздороваться в ответ.",
+          replyGreek: "γεια σου"
+        })
+      });
+      return;
+    }
+
+    sendJson(res, 200, { output_text: "Привет." });
+  });
+}
+
+function mockScenario() {
+  return {
+    topicTitle: "Заказ в кофейне: чай у стойки",
+    topicBrief: "Утро в маленькой кофейне, нужно заказать чай.",
+    characterName: "Мария",
+    characterRole: "бариста",
+    characterGender: "женский",
+    characterPersonality: "спокойная и внимательная",
+    learnerMission: "Поздороваться, попросить чай и уточнить количество.",
+    starterGreek: "γεια σου;",
+    conversationPlan: [
+      {
+        assistantMove: "Поздороваться.",
+        assistantQuestionGreek: "γεια σου;",
+        learnerTask: "Поздороваться.",
+        completionSignal: "Ученик поздоровался."
+      },
+      {
+        assistantMove: "Уточнить напиток.",
+        assistantQuestionGreek: "τσάι;",
+        learnerTask: "Попросить чай.",
+        completionSignal: "Ученик попросил чай."
+      },
+      {
+        assistantMove: "Уточнить количество.",
+        assistantQuestionGreek: "ένα;",
+        learnerTask: "Назвать количество.",
+        completionSignal: "Ученик назвал количество."
+      },
+      {
+        assistantMove: "Закрыть заказ.",
+        assistantQuestionGreek: "ευχαριστώ;",
+        learnerTask: "Поблагодарить.",
+        completionSignal: "Ученик поблагодарил."
+      }
+    ],
+    targetWords: ["γεια", "σου", "τσάι", "ένα", "νερό", "καφέ", "ευχαριστώ", "παρακαλώ"],
+    difficulty: "easy"
+  };
+}
+
+async function readJsonBody(req) {
+  const chunks = [];
+  for await (const chunk of req) {
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+}
+
+function sendJson(res, status, payload) {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store"
+  });
+  res.end(JSON.stringify(payload));
+}

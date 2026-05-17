@@ -7,12 +7,14 @@ import { fileURLToPath } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const publicDir = path.join(__dirname, "public");
-const dictionaryPath = path.join(__dirname, "data", "dictionary.json");
 
 await loadEnvFile(path.join(__dirname, ".env"));
 
 const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number.parseInt(process.env.PORT || "5173", 10);
+const dictionaryPath = process.env.DICTIONARY_PATH
+  ? path.resolve(process.env.DICTIONARY_PATH)
+  : path.join(__dirname, "data", "dictionary.json");
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || "";
 const OPENAI_BASE_URL = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
 const SCENARIO_MODEL = process.env.SCENARIO_MODEL || "gpt-5.5";
@@ -170,13 +172,23 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  const hostLabel = HOST === "127.0.0.1" ? "localhost" : HOST;
-  console.log(`Spikapotam is running at http://${hostLabel}:${PORT}`);
-  if (!OPENAI_API_KEY) {
-    console.log("OPENAI_API_KEY is not set. Spikapotam calls will be disabled.");
-  }
-});
+if (isMainModule()) {
+  startServer();
+}
+
+function startServer() {
+  return server.listen(PORT, HOST, () => {
+    const hostLabel = HOST === "127.0.0.1" ? "localhost" : HOST;
+    console.log(`Spikapotam is running at http://${hostLabel}:${PORT}`);
+    if (!OPENAI_API_KEY) {
+      console.log("OPENAI_API_KEY is not set. Spikapotam calls will be disabled.");
+    }
+  });
+}
+
+function isMainModule() {
+  return Boolean(process.argv[1] && path.resolve(process.argv[1]) === __filename);
+}
 
 async function loadEnvFile(envPath) {
   try {
@@ -1660,3 +1672,28 @@ function parsePositiveInteger(value, fallback) {
   if (!Number.isFinite(number) || number <= 0) return fallback;
   return number;
 }
+
+export {
+  HttpError,
+  server,
+  startServer,
+  buildKnownGreekVocabulary,
+  buildRealtimeInstructions,
+  buildSafeStarter,
+  cleanScenarioBrief,
+  enforceSameOriginRequest,
+  getUnknownGreekWords,
+  incrementSpokenWordCounts,
+  mergeDictionaryWords,
+  normalizeCharacterGender,
+  normalizeConversationPlan,
+  normalizeGreekWord,
+  normalizeKnownWords,
+  parseJsonOrRaw,
+  parseModelJson,
+  readDictionary,
+  resolvePublicPath,
+  selectRealtimeVoice,
+  withOptionalReasoning,
+  writeDictionary
+};

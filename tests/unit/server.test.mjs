@@ -1,0 +1,325 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { after, before, beforeEach, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "../..");
+const fixturePath = path.join(repoRoot, "tests", "fixtures", "dictionary.json");
+const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "spikapotam-unit-"));
+const dictionaryPath = path.join(tempDir, "dictionary.json");
+
+process.env.DICTIONARY_PATH = dictionaryPath;
+process.env.OPENAI_API_KEY = "";
+process.env.HOST = "127.0.0.1";
+process.env.PORT = "0";
+
+const app = await import(`../../server.mjs?unit=${Date.now()}`);
+
+let baseUrl;
+
+before(async () => {
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  const address = app.server.address();
+  baseUrl = `http://127.0.0.1:${address.port}`;
+});
+
+beforeEach(async () => {
+  await fs.copyFile(fixturePath, dictionaryPath);
+});
+
+after(async () => {
+  await new Promise((resolve, reject) => {
+    app.server.close((error) => (error ? reject(error) : resolve()));
+  });
+  await fs.rm(tempDir, { recursive: true, force: true });
+});
+
+describe("словарные функции", () => {
+  test("normalizeGreekWord делает сравнение устойчивым к регистру, ударениям и конечной сигме", () => {
+    assert.equal(app.normalizeGreekWord(" Καλημέρας! "), "καλημερασ");
+    assert.equal(app.normalizeGreekWord("ΤΣΆΙ;"), "τσαι");
+    assert.equal(app.normalizeGreekWord("hello"), "");
+  });
+
+  test("normalizeKnownWords принимает разные имена полей, убирает дубли и нормализует счетчик", () => {
+    const words = app.normalizeKnownWords([
+      { el: "Γεια", ru: "привет", type: "этикет", spokenCount: "3" },
+      { greek: "γεια", russian: "дубль", spokenCount: 10 },
+      { word: "νερό", translation: "вода", usageCount: "-2" },
+      ""
+    ]);
+
+    assert.equal(words.length, 2);
+    assert.deepEqual(
+      words.map((word) => [word.greek, word.russian, word.tag, word.spokenCount]),
+      [
+        ["Γεια", "привет", "этикет", 3],
+        ["νερό", "вода", "", 0]
+      ]
+    );
+    assert.ok(words.every((word) => Date.parse(word.addedAt)));
+  });
+
+  test("mergeDictionaryWords добавляет только новые нормализованные слова в начало списка", () => {
+    const existing = [{ greek: "καλημέρα", russian: "доброе утро" }];
+    const { added, words } = app.mergeDictionaryWords(existing, [
+      { greek: "Καλημερα", russian: "дубль" },
+      { greek: "νερό", russian: "вода", spokenCount: "4" },
+      { greek: "τσάι", russian: "чай", spokenCount: "-1" }
+    ]);
+
+    assert.deepEqual(
+      added.map((word) => [word.greek, word.spokenCount]),
+      [
+        ["νερό", 4],
+        ["τσάι", 0]
+      ]
+    );
+    assert.deepEqual(
+      words.map((word) => word.greek),
+      ["νερό", "τσάι", "καλημέρα"]
+    );
+  });
+
+  test("incrementSpokenWordCounts считает отдельные слова и фразы без учета ударений", () => {
+    const result = app.incrementSpokenWordCounts(
+      [
+        { greek: "καλημέρα", spokenCount: 1 },
+        { greek: "ένα νερό", spokenCount: 0 },
+        { greek: "νερό", spokenCount: 2 }
+      ],
+      "Καλημερα, θέλω ένα νερο και ένα νερό."
+    );
+
+    assert.deepEqual(result.updated, [
+      { greek: "καλημέρα", increment: 1, spokenCount: 2 },
+      { greek: "ένα νερό", increment: 2, spokenCount: 2 },
+      { greek: "νερό", increment: 2, spokenCount: 4 }
+    ]);
+  });
+
+  test("getUnknownGreekWords учитывает известные фразы как цельные выражения", () => {
+    const vocabulary = app.buildKnownGreekVocabulary([
+      { greek: "θέλω" },
+      { greek: "ένα νερό" }
+    ]);
+
+    assert.deepEqual(app.getUnknownGreekWords("θέλω ένα νερό και καφέ", vocabulary), [
+      "και",
+      "καφέ"
+    ]);
+  });
+});
+
+describe("сценарии и промпты", () => {
+  test("buildSafeStarter выбирает безопасное приветствие из словаря", () => {
+    assert.equal(
+      app.buildSafeStarter([{ greek: "γεια" }, { greek: "σου" }, { greek: "νερό" }]),
+      "γεια σου;"
+    );
+    assert.equal(app.buildSafeStarter([{ greek: "νερό" }, { greek: "καφέ" }]), "νερό καφέ");
+  });
+
+  test("normalizeConversationPlan заменяет греческие вопросы вне словаря запасными", () => {
+    const knownWords = [
+      { greek: "γεια" },
+      { greek: "σου" },
+      { greek: "ναι" },
+      { greek: "ή" },
+      { greek: "όχι" },
+      { greek: "ευχαριστώ" },
+      { greek: "πόσο" }
+    ];
+    const scenario = {
+      conversationPlan: [
+        {
+          assistantMove: "Начать",
+          assistantQuestionGreek: "άγνωστο;",
+          learnerTask: "Поздороваться",
+          completionSignal: "Есть приветствие"
+        },
+        {
+          assistantMove: "Спросить",
+          assistantQuestionGreek: "ναι ή όχι;",
+          learnerTask: "Ответить",
+          completionSignal: "Ответ дан"
+        },
+        {
+          assistantMove: "Финал",
+          assistantQuestionGreek: "ευχαριστώ;",
+          learnerTask: "Поблагодарить",
+          completionSignal: "Финал"
+        },
+        {
+          assistantMove: "Цена",
+          assistantQuestionGreek: "πόσο;",
+          learnerTask: "Спросить цену",
+          completionSignal: "Цена"
+        }
+      ]
+    };
+
+    const plan = app.normalizeConversationPlan(scenario, knownWords);
+
+    assert.equal(plan.length, 4);
+    assert.equal(plan[0].assistantQuestionGreek, "γεια σου;");
+    assert.equal(plan[1].assistantQuestionGreek, "ναι ή όχι;");
+  });
+
+  test("cleanScenarioBrief удаляет инструкции говорить по-русски", () => {
+    assert.equal(
+      app.cleanScenarioBrief("Вы в кафе. Собеседник говорит по-русски. Нужно купить чай.", "Кафе"),
+      "Вы в кафе. Нужно купить чай."
+    );
+    assert.equal(app.cleanScenarioBrief("Говорить на русском.", "Кафе"), "Кафе");
+  });
+
+  test("пол собеседника нормализуется и влияет на голос", () => {
+    assert.equal(app.normalizeCharacterGender("male"), "мужской");
+    assert.equal(app.normalizeCharacterGender("женщина"), "женский");
+    assert.equal(app.selectRealtimeVoice({ characterGender: "male" }), "cedar");
+    assert.equal(app.selectRealtimeVoice({ characterGender: "female" }), "marin");
+  });
+
+  test("withOptionalReasoning выключает reasoning только явными отключающими значениями", () => {
+    assert.deepEqual(app.withOptionalReasoning({ model: "x" }, "off"), { model: "x" });
+    assert.deepEqual(app.withOptionalReasoning({ model: "x" }, "low"), {
+      model: "x",
+      reasoning: { effort: "low" }
+    });
+  });
+});
+
+describe("защита и HTTP API", () => {
+  test("resolvePublicPath запрещает выход из public", () => {
+    assert.throws(() => app.resolvePublicPath("/../server.mjs"), /Доступ к файлу запрещён/);
+    assert.match(app.resolvePublicPath("/"), /public[/\\]index\.html$/);
+  });
+
+  test("enforceSameOriginRequest блокирует cross-site и чужой Origin", () => {
+    assert.throws(
+      () => app.enforceSameOriginRequest({ headers: { "sec-fetch-site": "cross-site" } }),
+      /другого сайта/
+    );
+    assert.throws(
+      () =>
+        app.enforceSameOriginRequest({
+          headers: { origin: "http://evil.test", host: "localhost:5173" }
+        }),
+      /другого источника/
+    );
+    assert.doesNotThrow(() =>
+      app.enforceSameOriginRequest({
+        headers: { origin: "http://localhost:5173", host: "localhost:5173" }
+      })
+    );
+  });
+
+  test("GET /api/status и /api/words возвращают состояние без OpenAI", async () => {
+    const status = await getJson("/api/status");
+    const words = await getJson("/api/words");
+
+    assert.deepEqual(status, {
+      ok: true,
+      hasOpenAIKey: false,
+      assistantName: "Spikapotam"
+    });
+    assert.equal(words.words.length, 20);
+  });
+
+  test("POST /api/words/spoken обновляет счетчики в файле словаря", async () => {
+    const result = await postJson("/api/words/spoken", {
+      transcript: "καλημερα, ναι και ναι"
+    });
+
+    assert.deepEqual(result.updated, [
+      { greek: "καλημέρα", increment: 1, spokenCount: 1 },
+      { greek: "ναι", increment: 2, spokenCount: 2 },
+      { greek: "και", increment: 1, spokenCount: 1 }
+    ]);
+
+    const persisted = JSON.parse(await fs.readFile(dictionaryPath, "utf8"));
+    assert.equal(persisted.find((word) => word.greek === "ναι").spokenCount, 2);
+  });
+
+  test("POST /api/words/remove удаляет слово нормализованно", async () => {
+    const result = await postJson("/api/words/remove", { greek: "ΚΑΛΗΜΕΡΑ" });
+
+    assert.equal(result.words.length, 19);
+    assert.equal(result.words.some((word) => word.greek === "καλημέρα"), false);
+  });
+
+  test("POST API блокирует cross-site до выполнения обработчика", async () => {
+    const response = await fetch(`${baseUrl}/api/words/spoken`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Sec-Fetch-Site": "cross-site"
+      },
+      body: JSON.stringify({ transcript: "ναι" })
+    });
+    const body = await response.json();
+
+    assert.equal(response.status, 403);
+    assert.match(body.error, /другого сайта/);
+  });
+
+  test("некорректный JSON и запросы без ключа возвращают понятные ошибки", async () => {
+    const malformed = await fetch(`${baseUrl}/api/words/spoken`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{"
+    });
+    const malformedBody = await malformed.json();
+    assert.equal(malformed.status, 400);
+    assert.match(malformedBody.error, /Некорректный JSON/);
+
+    const translation = await postRaw("/api/translate", { text: "γεια" });
+    assert.equal(translation.status, 401);
+    assert.match(translation.body.error, /ключ OpenAI/);
+  });
+
+  test("static слой отдает index, HEAD без тела и 404 для отсутствующего файла", async () => {
+    const page = await fetch(`${baseUrl}/`);
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /Голосовая практика греческого/);
+
+    const head = await fetch(`${baseUrl}/styles.css`, { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), "");
+
+    const missing = await fetch(`${baseUrl}/missing.js`);
+    assert.equal(missing.status, 404);
+  });
+});
+
+async function getJson(pathname) {
+  const response = await fetch(`${baseUrl}${pathname}`);
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+async function postJson(pathname, payload) {
+  const response = await fetch(`${baseUrl}${pathname}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+async function postRaw(pathname, payload) {
+  const response = await fetch(`${baseUrl}${pathname}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  return {
+    status: response.status,
+    body: await response.json()
+  };
+}

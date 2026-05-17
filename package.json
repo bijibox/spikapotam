@@ -6,9 +6,16 @@
   "scripts": {
     "dev": "node server.mjs",
     "start": "node server.mjs",
-    "check": "node --check server.mjs"
+    "check": "node --check server.mjs && node --check public/app.js && node --check tests/unit/server.test.mjs && node --check tests/unit/openai-api.test.mjs && node --check tests/e2e/app.spec.mjs && node --check playwright.config.mjs",
+    "test": "npm run test:unit && npm run test:e2e",
+    "test:unit": "node --test tests/unit/**/*.test.mjs",
+    "test:e2e": "playwright test",
+    "test:coverage": "node --test --experimental-test-coverage tests/unit/**/*.test.mjs"
   },
   "engines": {
     "node": ">=20"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.60.0"
   }
 }

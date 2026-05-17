@@ -1,0 +1,142 @@
+[
+  {
+    "greek": "γεια",
+    "russian": "привет",
+    "tag": "приветствие",
+    "addedAt": "2026-01-01T00:00:00.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "σου",
+    "russian": "тебе",
+    "tag": "местоимение",
+    "addedAt": "2026-01-01T00:00:01.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "σας",
+    "russian": "вам",
+    "tag": "местоимение",
+    "addedAt": "2026-01-01T00:00:02.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "καλημέρα",
+    "russian": "доброе утро",
+    "tag": "приветствие",
+    "addedAt": "2026-01-01T00:00:03.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "ευχαριστώ",
+    "russian": "спасибо",
+    "tag": "этикет",
+    "addedAt": "2026-01-01T00:00:04.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "παρακαλώ",
+    "russian": "пожалуйста",
+    "tag": "этикет",
+    "addedAt": "2026-01-01T00:00:05.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "ναι",
+    "russian": "да",
+    "tag": "ответ",
+    "addedAt": "2026-01-01T00:00:06.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "όχι",
+    "russian": "нет",
+    "tag": "ответ",
+    "addedAt": "2026-01-01T00:00:07.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "και",
+    "russian": "и",
+    "tag": "союз",
+    "addedAt": "2026-01-01T00:00:08.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "ένα",
+    "russian": "один",
+    "tag": "число",
+    "addedAt": "2026-01-01T00:00:09.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "δύο",
+    "russian": "два",
+    "tag": "число",
+    "addedAt": "2026-01-01T00:00:10.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "νερό",
+    "russian": "вода",
+    "tag": "еда",
+    "addedAt": "2026-01-01T00:00:11.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "καφέ",
+    "russian": "кофе",
+    "tag": "еда",
+    "addedAt": "2026-01-01T00:00:12.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "τσάι",
+    "russian": "чай",
+    "tag": "еда",
+    "addedAt": "2026-01-01T00:00:13.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "θέλω",
+    "russian": "я хочу",
+    "tag": "глагол",
+    "addedAt": "2026-01-01T00:00:14.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "έχω",
+    "russian": "у меня есть",
+    "tag": "глагол",
+    "addedAt": "2026-01-01T00:00:15.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "πού",
+    "russian": "где",
+    "tag": "вопрос",
+    "addedAt": "2026-01-01T00:00:16.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "πόσο",
+    "russian": "сколько",
+    "tag": "вопрос",
+    "addedAt": "2026-01-01T00:00:17.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "είναι",
+    "russian": "есть",
+    "tag": "глагол",
+    "addedAt": "2026-01-01T00:00:18.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "εντάξει",
+    "russian": "хорошо",
+    "tag": "ответ",
+    "addedAt": "2026-01-01T00:00:19.000Z",
+    "spokenCount": 0
+  }
+]
