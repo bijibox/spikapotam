@@ -92,6 +92,10 @@ describe("OpenAI-backed API", () => {
       nextStepIndex: 1,
       completesCurrentStep: true,
       answerType: "answers_current_step",
+      deviationType: "none",
+      shouldReanchor: false,
+      reanchorQuestion: "",
+      partialCredit: 1,
       reason: "Ответ закрывает текущий шаг."
     });
   });
@@ -235,6 +239,10 @@ function createMockOpenAiServer() {
         output_text: JSON.stringify({
           completesCurrentStep: true,
           answerType: "answers_current_step",
+          deviationType: "none",
+          shouldReanchor: false,
+          reanchorQuestion: "",
+          partialCredit: 1,
           reason: "Ответ закрывает текущий шаг."
         })
       });

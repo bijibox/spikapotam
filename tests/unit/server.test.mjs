@@ -120,10 +120,10 @@ describe("сценарии и промпты", () => {
       app.buildSafeStarter([{ greek: "γεια" }, { greek: "σου" }, { greek: "νερό" }]),
       "γεια σου;"
     );
-    assert.equal(app.buildSafeStarter([{ greek: "νερό" }, { greek: "καφέ" }]), "νερό καφέ");
+    assert.equal(app.buildSafeStarter([{ greek: "νερό" }, { greek: "καφέ" }]), "");
   });
 
-  test("normalizeConversationPlan заменяет греческие вопросы вне словаря запасными", () => {
+  test("normalizeConversationPlan не подменяет греческие вопросы вне словаря", () => {
     const knownWords = [
       { greek: "γεια" },
       { greek: "σου" },
@@ -165,8 +165,42 @@ describe("сценарии и промпты", () => {
     const plan = app.normalizeConversationPlan(scenario, knownWords);
 
     assert.equal(plan.length, 4);
-    assert.equal(plan[0].assistantQuestionGreek, "γεια σου;");
+    assert.equal(plan[0].assistantQuestionGreek, "άγνωστο;");
     assert.equal(plan[1].assistantQuestionGreek, "ναι ή όχι;");
+  });
+
+  test("винный сценарий без κρασί в активном словаре не проходит проверку", async () => {
+    const knownWords = await app.readDictionary();
+    const draft = makeValidScenarioDraft(knownWords, "Заказ вина");
+    draft.topicTitle = "Заказ вина: выбор напитка к ужину";
+    draft.topicBrief = "Вечер в кафе, нужно заказать вино к ужину.";
+    draft.learnerMission = "Поздороваться и заказать вино к еде.";
+
+    const validation = app.validateScenarioDraft(draft, knownWords);
+
+    assert.equal(validation.ok, false);
+    assert.ok(
+      validation.errors.some((error) => error.code === "mission_key_word_not_in_dictionary")
+    );
+  });
+
+  test("греческий вопрос собеседника не может говорить от лица ученика", async () => {
+    const knownWords = [
+      ...(await app.readDictionary()),
+      { greek: "καλησπέρα" },
+      { greek: "τι" },
+      { greek: "πίνω" }
+    ];
+    const draft = makeValidScenarioDraft(knownWords);
+    draft.starterGreek = "καλησπέρα σας τι πίνω;";
+    draft.conversationPlan[0].assistantQuestionGreek = "καλησπέρα σας τι πίνω;";
+
+    const validation = app.validateScenarioDraft(draft, knownWords);
+
+    assert.equal(validation.ok, false);
+    assert.ok(
+      validation.errors.some((error) => error.code === "assistant_question_wrong_perspective")
+    );
   });
 
   test("cleanScenarioBrief удаляет инструкции говорить по-русски", () => {

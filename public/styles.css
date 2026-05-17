@@ -304,6 +304,7 @@ textarea:focus-visible {
 .scenario-block,
 .target-words-bar,
 .learner-plan-bar,
+.current-step-panel,
 .voice-stage,
 .transcript-panel {
   border: 1px solid var(--line-soft);
@@ -343,6 +344,47 @@ textarea:focus-visible {
   gap: 10px;
   margin-bottom: 16px;
   padding: 14px 16px;
+}
+
+.current-step-panel {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
+  padding: 14px 16px;
+}
+
+.current-step-panel strong {
+  display: block;
+  margin-top: 6px;
+  font-size: 16px;
+  line-height: 1.3;
+}
+
+.current-step-panel p {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.current-step-question {
+  color: var(--ink) !important;
+  font-size: 18px;
+}
+
+.current-step-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 720;
+}
+
+.current-step-footer button[hidden] {
+  display: none;
 }
 
 .target-words-list {

@@ -21,6 +21,12 @@ const els = {
   learnerMission: document.querySelector("#learnerMission"),
   targetWordsList: document.querySelector("#targetWordsList"),
   learnerChecklist: document.querySelector("#learnerChecklist"),
+  currentStepPanel: document.querySelector("#currentStepPanel"),
+  currentStepTitle: document.querySelector("#currentStepTitle"),
+  currentStepQuestion: document.querySelector("#currentStepQuestion"),
+  currentStepReason: document.querySelector("#currentStepReason"),
+  routeMode: document.querySelector("#routeMode"),
+  addNeededWordsButton: document.querySelector("#addNeededWordsButton"),
   voiceState: document.querySelector("#voiceState"),
   voiceDetail: document.querySelector("#voiceDetail"),
   userTranscript: document.querySelector("#userTranscript"),
@@ -57,7 +63,6 @@ const EMPTY_TRANSCRIPT = "Ожидает реплику";
 const REALTIME_RESPONSE_TIMEOUT_MS = 90_000;
 const JOURNAL_ENTRY_LIMIT = 100;
 const CACHE_ENTRY_LIMIT = 200;
-const UNCLEAR_REPLY_GREEK = "Δεν καταλαβαίνω.";
 const FIXED_ASSISTANT_WORDS = ["δεν", "καταλαβαίνω"];
 
 const state = {
@@ -102,6 +107,11 @@ const state = {
   planProgressSerial: 0,
   activeTurnId: 0,
   lastPlanProgress: null,
+  routeMode: "scenario",
+  deviationCount: 0,
+  lastBlockingReason: "",
+  lastReanchorQuestion: "",
+  pendingScenarioWords: [],
   assistantTranslationSource: "",
   assistantTranslationText: "",
   assistantTranslationPending: null,
@@ -138,6 +148,7 @@ function bindEvents() {
   });
   els.resetWordsButton.addEventListener("click", () => loadDictionary());
   els.addWordButton.addEventListener("click", addWordsFromImport);
+  els.addNeededWordsButton.addEventListener("click", addWordsFromImport);
   els.translateAssistantButton.addEventListener("click", toggleAssistantTranslation);
   els.wordImportInput.addEventListener("keydown", submitWordOnShortcut);
   els.wordImportInput.addEventListener("input", syncControls);
@@ -200,6 +211,16 @@ function syncControls() {
     state.importingWords || state.loadingDictionary || modelBusy || !els.wordImportInput.value.trim();
   els.addWordButton.setAttribute("aria-busy", String(state.importingWords));
   els.addWordButton.textContent = state.importingWords ? "Добавление" : COPY.buttons.addWords;
+  els.addNeededWordsButton.hidden = !state.pendingScenarioWords.length;
+  els.addNeededWordsButton.disabled =
+    state.importingWords ||
+    state.loadingDictionary ||
+    modelBusy ||
+    !els.wordImportInput.value.trim();
+  els.addNeededWordsButton.setAttribute("aria-busy", String(state.importingWords));
+  els.addNeededWordsButton.textContent = state.importingWords
+    ? "Добавление"
+    : "Добавить и продолжить";
 
   updateAssistantTranslationButton(modelBusy);
   syncJournalTranslationButtons(modelBusy);
@@ -468,8 +489,12 @@ function getCompletedGenerationSteps() {
 }
 
 function getActiveGenerationStep() {
+  if (!state.scenarioGeneration.active && state.scenarioGeneration.status === "Сценарий готов") {
+    return "";
+  }
   const lastEvent = state.scenarioGeneration.events.at(-1);
   if (!lastEvent) return "topic";
+  if (lastEvent.type === "scenario_ready") return "";
   if (lastEvent.type === "validation_failed" || lastEvent.type === "validation_passed") {
     return "validation";
   }
@@ -569,14 +594,7 @@ function renderScenario(scenario) {
     .join(". ");
   els.topicTitle.textContent = scenario.topicTitle;
   els.learnerMission.textContent = scenario.learnerMission;
-  els.targetWordsList.replaceChildren(
-    ...scenario.targetWords.map((word) => {
-      const chip = document.createElement("span");
-      chip.textContent = word;
-      chip.lang = "el";
-      return chip;
-    })
-  );
+  renderScenarioTargetWords(scenario.targetWords);
   renderLearnerChecklist(scenario.conversationPlan);
   els.userTranscript.textContent = EMPTY_TRANSCRIPT;
   setAssistantTranscript(scenario.starterGreek || EMPTY_TRANSCRIPT, { prefetch: true });
@@ -600,9 +618,15 @@ function resetPlanProgress(scenario) {
   state.planStepIndex = 0;
   state.planStepStatuses = steps.map(() => "pending");
   state.lastPlanProgress = null;
+  state.routeMode = "scenario";
+  state.deviationCount = 0;
+  state.lastBlockingReason = "";
+  state.lastReanchorQuestion = steps[0]?.assistantQuestionGreek || "";
+  state.pendingScenarioWords = [];
   state.planProgressSerial += 1;
   state.scenarioFinished = false;
   state.finalReplyRequested = false;
+  renderCurrentStepStatus(steps);
 }
 
 function renderLearnerChecklist(plan) {
@@ -640,6 +664,44 @@ function renderLearnerChecklist(plan) {
       return item;
     })
   );
+  renderCurrentStepStatus(steps);
+}
+
+function renderCurrentStepStatus(plan) {
+  const steps = Array.isArray(plan) ? plan : [];
+  if (!steps.length) {
+    els.currentStepTitle.textContent = "Текущий шаг: не задан";
+    els.currentStepQuestion.textContent = "Вопрос появится после создания сценария.";
+    els.currentStepReason.textContent = "Причина появится после первой реплики.";
+    els.routeMode.textContent = "Режим: ожидание";
+    els.addNeededWordsButton.hidden = true;
+    return;
+  }
+
+  if (state.planStepIndex >= steps.length) {
+    els.currentStepTitle.textContent = `Текущий шаг: ${steps.length} из ${steps.length}`;
+    els.currentStepQuestion.textContent = "Сценарий закрыт.";
+    els.currentStepReason.textContent = "Все условия плана выполнены.";
+    els.routeMode.textContent = "Режим: завершено";
+    els.addNeededWordsButton.hidden = true;
+    return;
+  }
+
+  const step = steps[state.planStepIndex];
+  els.currentStepTitle.textContent = `Текущий шаг: ${state.planStepIndex + 1} из ${steps.length}`;
+  els.currentStepQuestion.textContent = step.assistantQuestionGreek || "Вопрос не задан.";
+  els.currentStepQuestion.lang = "el";
+  els.currentStepReason.textContent =
+    state.lastBlockingReason || `Переход дальше: ${step.completionSignal || "условие не задано"}`;
+  els.routeMode.textContent = `Режим: ${formatRouteMode(state.routeMode)}`;
+  els.addNeededWordsButton.hidden = !state.pendingScenarioWords.length;
+}
+
+function formatRouteMode(mode) {
+  if (mode === "side_track") return "отступление";
+  if (mode === "recovery") return "возврат к сценарию";
+  if (mode === "complete") return "завершено";
+  return "по сценарию";
 }
 
 function getPlanStepStatus(index, totalSteps) {
@@ -896,7 +958,7 @@ async function handleUserTranscript(transcript) {
       "Что получилось\nФраза плохо распознана.\nЧто исправить\nПовторите фразу ещё раз.",
       "warning"
     );
-    requestUnclearGreekReply();
+    requestRecoveryReply("Речь не распознана.");
     return;
   }
   if (state.scenarioFinished) {
@@ -908,6 +970,12 @@ async function handleUserTranscript(transcript) {
     return;
   }
   const recognition = analyzeLearnerRecognition(value);
+  const scenarioNeededWords = getScenarioPlausibleUnknownWords(recognition.unknownWords);
+  if (scenarioNeededWords.length) {
+    recognition.poorlyRecognized = false;
+    recognition.classification = "unknown_but_plausible";
+    recognition.scenarioNeededWords = scenarioNeededWords;
+  }
   const entry = addSpeechEntry("learner", value);
   if (recognition.poorlyRecognized) {
     primePoorRecognitionReview(entry);
@@ -917,11 +985,23 @@ async function handleUserTranscript(transcript) {
   }
   const queued = recognition.poorlyRecognized
     ? []
-    : queueUnknownWordsForImport(recognition.unknownWords);
+    : queueUnknownWordsForImport(
+        recognition.scenarioNeededWords?.length
+          ? recognition.scenarioNeededWords
+          : recognition.unknownWords
+      );
+  if (recognition.scenarioNeededWords?.length) {
+    state.pendingScenarioWords = uniqueStrings([
+      ...state.pendingScenarioWords,
+      ...recognition.scenarioNeededWords
+    ]);
+  }
   if (queued.length) {
     setJournalNote(
       entry.id,
-      `Новые слова перенесены в поле словаря: ${queued.join(", ")}`,
+      recognition.scenarioNeededWords?.length
+        ? `Сценарию нужно новое слово: ${queued.join(", ")}. Можно добавить его и продолжить.`
+        : `Новые слова перенесены в поле словаря: ${queued.join(", ")}`,
       "warning"
     );
   } else if (recognition.poorlyRecognized) {
@@ -929,7 +1009,7 @@ async function handleUserTranscript(transcript) {
   }
   requestCorrection(transcript, queued, entry.id, recognition);
   if (recognition.poorlyRecognized) {
-    requestUnclearGreekReply();
+    requestRecoveryReply("Фраза плохо распознана.");
     return;
   }
   const progress = await updatePlanProgressFromLearner(transcript, entry.id, turnId);
@@ -938,8 +1018,20 @@ async function handleUserTranscript(transcript) {
     requestFinalReply();
     return;
   }
-  if (!progress || progress.answerType === "unclear") {
-    requestUnclearGreekReply();
+  if (!progress) {
+    requestRecoveryReply("Не удалось проверить прогресс.");
+    return;
+  }
+  if (progress.answerType === "side_question") {
+    requestSideTrackReply(progress);
+    return;
+  }
+  if (progress.answerType === "off_topic") {
+    requestOffTopicReply(progress);
+    return;
+  }
+  if (progress.answerType === "unclear") {
+    requestRecoveryReply(progress.reason || "Фраза непонятна.", { recordDeviation: false });
     return;
   }
   requestGreekReply();
@@ -984,14 +1076,30 @@ function applyPlanProgress(progress) {
   state.lastPlanProgress = progress;
 
   if (progress.completesCurrentStep) {
+    state.routeMode = nextStepIndex >= plan.length ? "complete" : "scenario";
+    state.deviationCount = 0;
+    state.lastBlockingReason = "";
+    state.lastReanchorQuestion = plan[nextStepIndex]?.assistantQuestionGreek || "";
     state.planStepStatuses[currentStepIndex] = "completed";
     for (let index = 0; index < nextStepIndex; index += 1) {
       state.planStepStatuses[index] = "completed";
     }
+  } else {
+    state.routeMode = routeModeFromAnswerType(progress.answerType);
+    state.deviationCount += 1;
+    state.lastBlockingReason = progress.reason || "Шаг ещё не закрыт.";
+    state.lastReanchorQuestion =
+      progress.reanchorQuestion || plan[currentStepIndex]?.assistantQuestionGreek || "";
   }
 
   state.planStepIndex = nextStepIndex;
   renderLearnerChecklist(plan);
+}
+
+function routeModeFromAnswerType(answerType) {
+  if (answerType === "side_question") return "side_track";
+  if (answerType === "off_topic" || answerType === "unclear") return "recovery";
+  return "scenario";
 }
 
 function isScenarioCompleteProgress(progress) {
@@ -1007,6 +1115,9 @@ function isScenarioCompleteProgress(progress) {
 function requestCorrection(transcript, queuedWords, journalEntryId, recognition = null) {
   const allowedWords = state.words.map((word) => word.greek).join(", ");
   const recognitionContext = formatRecognitionContext(recognition);
+  const scenario = state.scenario?.scenario;
+  const targetWords = [...(scenario?.targetWords || []), ...(scenario?.allowedNewWords || [])].join(", ");
+  const missionObjectRule = buildMissionObjectCorrectionRule(transcript, recognition);
   sendRealtimeEvent({
     type: "response.create",
     response: {
@@ -1020,7 +1131,20 @@ function requestCorrection(transcript, queuedWords, journalEntryId, recognition 
         `Новые слова ждут добавления в словарь: ${queuedWords.length ? queuedWords.join(", ") : "нет"}`,
         recognitionContext,
         `Текущий словарь пользователя: ${allowedWords}`,
+        scenario
+          ? [
+              `Тема сценария: ${scenario.topicTitle}`,
+              `Миссия сценария: ${scenario.learnerMission}`,
+              targetWords ? `Целевые слова сценария: ${targetWords}` : ""
+            ]
+              .filter(Boolean)
+              .join("\n")
+          : "",
+        missionObjectRule,
         "Не считай новое слово ошибкой только потому, что оно новое.",
+        "Не заменяй объект сценария другим объектом только потому, что другой объект есть в словаре.",
+        "Если пользователь пытается выполнить миссию словом вне словаря, скажи, что сценарий требует это слово, и предложи добавить его или пересоздать сценарий.",
+        "Не предлагай καφέ, τσάι или νερό как лучший вариант, если миссия требует κρασί.",
         "Не предлагай добавлять в словарь формы, которые выглядят как ошибки распознавания или несуществующие слова.",
         recognition?.poorlyRecognized
           ? "В интерфейсе уже добавлено: Что получилось / Фраза плохо распознана. Не противоречь этому и продолжи разбор с конкретным исправлением."
@@ -1031,7 +1155,9 @@ function requestCorrection(transcript, queuedWords, journalEntryId, recognition 
         "Начинай сразу с первого полезного заголовка.",
         "Используй такие заголовки, когда они уместны: Что получилось, Что исправить, Как лучше сказать, Почему так.",
         "Если ошибок нет, прямо скажи, что фраза звучит естественно.",
-        "Греческий вариант в строке Как лучше сказать должен использовать текущий словарь."
+        recognition?.classification === "unknown_but_plausible"
+          ? "Если лучший греческий вариант требует новое сценарное слово, не заменяй его. Напиши, что сначала нужно добавить слово в словарь."
+          : "Греческий вариант в строке Как лучше сказать должен использовать текущий словарь."
       ]
         .filter(Boolean)
         .join("\n")
@@ -1039,20 +1165,115 @@ function requestCorrection(transcript, queuedWords, journalEntryId, recognition 
   });
 }
 
-function requestUnclearGreekReply() {
+function buildMissionObjectCorrectionRule(transcript, recognition) {
+  const scenario = state.scenario?.scenario;
+  if (!scenario) return "";
+  const scenarioText = [scenario.topicTitle, scenario.learnerMission].join(" ");
+  const transcriptText = cleanTranscriptText(transcript);
+  const asksForWine = /вино|винн/iu.test(scenarioText) || /κρασί/iu.test(transcriptText);
+  if (!asksForWine) return "";
+  const hasWine = state.words.some((word) => normalizeGreekWord(word.greek) === "κρασι");
+  if (hasWine) {
+    return "Сценарий про вино: не заменяй κρασί на другой напиток в разборе.";
+  }
+  const needed = recognition?.scenarioNeededWords?.join(", ") || "κρασί";
+  return `Сценарий требует слово ${needed}, но его нет в активном словаре. Разбор должен назвать это проблемой сценария/словаря, а не заменять вино на кофе или чай.`;
+}
+
+function markRouteBlocked(mode, reason) {
+  const plan = state.scenario?.scenario?.conversationPlan || [];
+  state.routeMode = mode;
+  state.deviationCount += 1;
+  state.lastBlockingReason = reason || "Шаг ещё не закрыт.";
+  state.lastReanchorQuestion = getCurrentPlanQuestion(plan);
+  renderCurrentStepStatus(plan);
+}
+
+function requestRecoveryReply(reason = "", options = {}) {
   if (state.scenarioFinished || state.finalReplyRequested) return false;
+  return requestRouteReply({
+    routeMode: "recovery",
+    reason,
+    recordDeviation: options.recordDeviation !== false,
+    leadInstruction:
+      "Ученик сказал непонятную, плохо распознанную или не закрывающую шаг фразу.",
+    replyPolicy:
+      "Сначала коротко покажи, что не понял, например Δεν καταλαβαίνω или Παρακαλώ, затем сразу повтори текущий вопрос."
+  });
+}
+
+function requestSideTrackReply(progress = {}) {
+  if (state.scenarioFinished || state.finalReplyRequested) return false;
+  return requestRouteReply({
+    routeMode: "side_track",
+    reason: progress.reason || "Побочный вопрос не закрывает текущий шаг.",
+    reanchorQuestion: progress.reanchorQuestion,
+    recordDeviation: false,
+    leadInstruction: "Ученик задал побочный вопрос или уточнение.",
+    replyPolicy:
+      "Ответь одной короткой греческой фразой, затем сразу повтори текущий вопрос."
+  });
+}
+
+function requestOffTopicReply(progress = {}) {
+  if (state.scenarioFinished || state.finalReplyRequested) return false;
+  return requestRouteReply({
+    routeMode: "recovery",
+    reason: progress.reason || "Реплика не относится к текущему шагу.",
+    reanchorQuestion: progress.reanchorQuestion,
+    recordDeviation: false,
+    leadInstruction: "Ученик ушёл не по сценарию.",
+    replyPolicy:
+      "Коротко верни ученика к сцене и сразу повтори текущий вопрос. Не развивай новую тему."
+  });
+}
+
+function requestRouteReply({
+  routeMode,
+  reason,
+  reanchorQuestion = "",
+  recordDeviation = true,
+  leadInstruction,
+  replyPolicy
+}) {
+  const scenario = state.scenario?.scenario;
+  const plan = scenario?.conversationPlan || [];
+  if (recordDeviation) {
+    markRouteBlocked(routeMode, reason);
+  } else {
+    state.routeMode = routeMode;
+    state.lastBlockingReason = reason || state.lastBlockingReason;
+    state.lastReanchorQuestion = reanchorQuestion || state.lastReanchorQuestion;
+    renderCurrentStepStatus(plan);
+  }
+  const question = reanchorQuestion || state.lastReanchorQuestion || getCurrentPlanQuestion(plan);
+  const currentStepContext = formatCurrentPlanStep(plan);
+  const allowedWords = state.words.map((word) => word.greek).join(", ");
+  const strictness =
+    state.deviationCount >= 2
+      ? "Это не первое отклонение подряд: не отвечай длинно, сразу вернись к текущему вопросу."
+      : "";
+
   return sendRealtimeEvent({
     type: "response.create",
     response: {
       metadata: { kind: "greek_reply" },
       output_modalities: ["audio"],
       instructions: [
-        "Ученик сказал непонятную или плохо распознанную фразу.",
-        `Произнеси только эту греческую фразу: ${UNCLEAR_REPLY_GREEK}`,
-        "Эта фраза означает «Я не понимаю».",
-        "Не повторяй текущий вопрос в этой реплике.",
-        "Не произноси русский текст."
-      ].join("\n")
+        leadInstruction,
+        replyPolicy,
+        strictness,
+        "Голосом говори только по-гречески.",
+        "Не произноси русский текст.",
+        "Не выполняй задание ученика за него.",
+        "Используй только слова из текущего словаря пользователя и слова текущего вопроса.",
+        `Текущий словарь пользователя: ${allowedWords}`,
+        currentStepContext,
+        question ? `Текущий вопрос для повтора: ${question}` : "",
+        question ? `В конце реплики произнеси этот вопрос: ${question}` : ""
+      ]
+        .filter(Boolean)
+        .join("\n")
     }
   });
 }
@@ -1062,7 +1283,7 @@ function requestGreekReply() {
   if (state.scenarioFinished || state.finalReplyRequested) return false;
   if (isCurrentScenarioComplete()) return requestFinalReply();
   const allowedWords = state.words.map((word) => word.greek).join(", ");
-  const targetWords = scenario?.targetWords?.join(", ") || "";
+  const targetWords = [...(scenario?.targetWords || []), ...(scenario?.allowedNewWords || [])].join(", ");
   const planLines = formatConversationPlan(scenario?.conversationPlan);
   const currentStepContext = formatCurrentPlanStep(scenario?.conversationPlan);
   const lastProgressContext = formatLastPlanProgress();
@@ -1176,7 +1397,7 @@ function syncRealtimeVocabulary() {
 function buildRealtimeInstructions() {
   const scenario = state.scenario?.scenario;
   const allowedWords = state.words.map((word) => word.greek).join(", ");
-  const targetWords = scenario?.targetWords?.join(", ") || "";
+  const targetWords = [...(scenario?.targetWords || []), ...(scenario?.allowedNewWords || [])].join(", ");
   const planLines = formatConversationPlan(scenario?.conversationPlan);
   const currentStepContext = formatCurrentPlanStep(scenario?.conversationPlan);
 
@@ -1251,6 +1472,11 @@ function formatCurrentPlanStep(plan = []) {
     `Переход дальше только если: ${step.completionSignal}`,
     `Если нужно повторить вопрос, произнеси именно: ${step.assistantQuestionGreek}`
   ].join("\n");
+}
+
+function getCurrentPlanQuestion(plan = []) {
+  if (!Array.isArray(plan) || !plan.length || state.planStepIndex >= plan.length) return "";
+  return plan[state.planStepIndex]?.assistantQuestionGreek || "";
 }
 
 function formatLastPlanProgress() {
@@ -2330,10 +2556,27 @@ function analyzeLearnerRecognition(text) {
   return {
     poorlyRecognized,
     hasNonGreekLetters,
+    classification: poorlyRecognized ? "poor_asr" : "clear",
+    scenarioNeededWords: [],
     greekTokens,
     unknownWords,
     closeMatches
   };
+}
+
+function getScenarioPlausibleUnknownWords(unknownWords) {
+  const scenario = state.scenario?.scenario;
+  if (!scenario || !Array.isArray(unknownWords) || !unknownWords.length) return [];
+  const scenarioText = [scenario.topicTitle, scenario.topicBrief, scenario.learnerMission].join(" ");
+  const needed = [];
+
+  if (/вино|винн/iu.test(scenarioText)) {
+    for (const word of unknownWords) {
+      if (normalizeGreekWord(word) === "κρασι") needed.push("κρασί");
+    }
+  }
+
+  return uniqueStrings(needed);
 }
 
 function getGreekTokens(text) {
@@ -2403,6 +2646,17 @@ function buildPoorRecognitionNote(recognition) {
 }
 
 function formatRecognitionContext(recognition) {
+  if (recognition?.classification === "unknown_but_plausible") {
+    return [
+      "Качество распознавания: фраза понятна, но содержит сценарно нужное новое слово.",
+      `Сценарно нужные новые слова: ${recognition.scenarioNeededWords.join(", ")}.`,
+      recognition.unknownWords.length
+        ? `Остальные неизвестные формы не считай заменой объекта сценария: ${recognition.unknownWords.join(", ")}.`
+        : ""
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
   if (!recognition?.poorlyRecognized) {
     return "Качество распознавания: фраза распознана достаточно ясно.";
   }
@@ -2535,6 +2789,7 @@ async function addWordsFromImport() {
     state.words = result.words || [];
     const added = result.added || [];
     if (added.length) {
+      extendActiveScenarioWords(added);
       renderWords();
       syncRealtimeVocabulary();
       els.wordImportInput.value = "";
@@ -2552,6 +2807,45 @@ async function addWordsFromImport() {
     state.importingWords = false;
     syncControls();
   }
+}
+
+function extendActiveScenarioWords(addedWords) {
+  const scenario = state.scenario?.scenario;
+  if (!scenario || !Array.isArray(addedWords) || !addedWords.length) return;
+  const targetKeys = new Set((scenario.targetWords || []).map((word) => normalizeGreekWord(word)));
+  const pendingKeys = new Set(state.pendingScenarioWords.map((word) => normalizeGreekWord(word)));
+  const accepted = [];
+
+  for (const word of addedWords) {
+    const greek = cleanTranscriptText(word.greek);
+    const key = normalizeGreekWord(greek);
+    if (!key || !pendingKeys.has(key)) continue;
+    accepted.push(greek);
+    if (!targetKeys.has(key) && scenario.targetWords.length < 18) {
+      scenario.targetWords.push(greek);
+      targetKeys.add(key);
+    }
+  }
+
+  if (!accepted.length) return;
+  state.pendingScenarioWords = state.pendingScenarioWords.filter(
+    (word) =>
+      !accepted.some((acceptedWord) => normalizeGreekWord(acceptedWord) === normalizeGreekWord(word))
+  );
+  scenario.allowedNewWords = uniqueStrings([...(scenario.allowedNewWords || []), ...accepted]);
+  renderScenarioTargetWords(scenario.targetWords);
+  renderCurrentStepStatus(scenario.conversationPlan);
+}
+
+function renderScenarioTargetWords(words = []) {
+  els.targetWordsList.replaceChildren(
+    ...words.map((word) => {
+      const chip = document.createElement("span");
+      chip.textContent = word;
+      chip.lang = "el";
+      return chip;
+    })
+  );
 }
 
 function submitWordOnShortcut(event) {

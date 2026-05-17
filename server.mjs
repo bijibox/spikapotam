@@ -114,6 +114,20 @@ const scenarioAssistantMissionLeakPatterns = Object.freeze([
   /собеседник\s+заказывает/iu,
   /персонаж\s+покупает/iu
 ]);
+const scenarioConceptRequirements = Object.freeze([
+  {
+    concept: "wine",
+    russianPattern: /вино|вина|вину|вином|винн/iu,
+    greekKeys: ["κρασι"],
+    greekLabel: "κρασί",
+    orderKeys: ["θελω", "ηθελα"],
+    description: "вино"
+  }
+]);
+const assistantWrongPerspectiveSequences = Object.freeze([
+  ["τι", "πινω"]
+]);
+const assistantWrongPerspectiveTokens = new Set(["θελω", "ηθελα", "πινω"]);
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -452,6 +466,10 @@ async function handleScenarioProgress(req, res) {
       nextStepIndex: 0,
       completesCurrentStep: false,
       answerType: "unclear",
+      deviationType: "unclear",
+      shouldReanchor: false,
+      reanchorQuestion: "",
+      partialCredit: 0,
       reason: "У сценария нет плана."
     });
     return;
@@ -468,17 +486,32 @@ async function handleScenarioProgress(req, res) {
     : {
         completesCurrentStep: false,
         answerType: "unclear",
+        deviationType: "unclear",
+        shouldReanchor: true,
+        reanchorQuestion: plan[currentStepIndex]?.assistantQuestionGreek || "",
+        partialCredit: 0,
         reason: "Речь ученика не распознана."
       };
   const nextStepIndex = progress.completesCurrentStep
     ? Math.min(currentStepIndex + 1, plan.length)
     : currentStepIndex;
+  const answerType = progress.answerType || "unclear";
+  const completesCurrentStep = Boolean(progress.completesCurrentStep);
+  const shouldReanchor =
+    typeof progress.shouldReanchor === "boolean" ? progress.shouldReanchor : !completesCurrentStep;
+  const reanchorQuestion =
+    cleanFieldText(progress.reanchorQuestion) ||
+    (shouldReanchor ? plan[currentStepIndex]?.assistantQuestionGreek || "" : "");
 
   sendJson(res, 200, {
     currentStepIndex,
     nextStepIndex,
-    completesCurrentStep: Boolean(progress.completesCurrentStep),
-    answerType: progress.answerType || "unclear",
+    completesCurrentStep,
+    answerType,
+    deviationType: progress.deviationType || (answerType === "answers_current_step" ? "none" : answerType),
+    shouldReanchor,
+    reanchorQuestion,
+    partialCredit: clampProgressCredit(progress.partialCredit),
     reason: progress.reason || ""
   });
 }
@@ -715,7 +748,7 @@ async function generateScenarioWithAgent(knownWords, eventSink = null, options =
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     const seed = crypto.randomBytes(8).toString("hex");
-    const topicFamily = options.topicFamily || selectScenarioTopicFamily();
+    const topicFamily = options.topicFamily || selectScenarioTopicFamily(normalizedKnownWords);
     const draft = createEmptyScenarioDraft({
       runId,
       attempt,
@@ -1106,6 +1139,9 @@ function buildScenarioAgentInstructions() {
     "Call granular tools to fill or correct the draft. The server validates every draft deterministically.",
     "When validation errors are provided, fix the exact fields with the relevant tools.",
     "Use only Greek words from the active dictionary for starterGreek, assistantQuestionGreek, and targetWords.",
+    "Do not choose a topic or mission whose key object cannot be said with the active dictionary.",
+    "If the active dictionary lacks κρασί, do not create a wine-ordering scenario; choose a drink scenario using available words such as καφέ, τσάι, or νερό.",
+    "The interlocutor's Greek questions must match their role and must not use first-person learner actions such as τι πίνω or θέλω.",
     "All non-Greek scenario fields must be in Russian.",
     "Do not place prompt instructions or language-policy instructions inside scenario fields.",
     "Do not make the interlocutor complete the learner's mission. The learner is the customer/visitor/requester.",
@@ -1143,6 +1179,12 @@ function buildScenarioAgentTurnPrompt({ draft, knownWords, lastValidationErrors,
     "",
     "Active dictionary:",
     wordLines,
+    "",
+    "Required scenario feasibility:",
+    "- The learner must be able to complete the mission using only active dictionary words and the targetWords you select.",
+    "- If topicTitle, topicBrief, or learnerMission mentions wine, active dictionary and targetWords must contain κρασί. If κρασί is unavailable, change the topic away from wine.",
+    "- starterGreek and each assistantQuestionGreek must be short, functional, and spoken from the interlocutor's perspective.",
+    "- Never use first-person interlocutor mistakes such as τι πίνω or θέλω when the learner is the one ordering or asking.",
     "",
     "Build one practical A1-A2 scenario for a 3-5 minute strict speaking drill.",
     "Prefer 4-6 plan steps. Keep every assistant Greek question short: at most 12 Greek tokens.",
@@ -1805,6 +1847,8 @@ function validateScenarioDraft(draft, knownWords, context = {}) {
     seenTargetWords.add(key);
   }
 
+  errors.push(...validateMissionVocabularyCoverage(draft, knownWords, targetWords));
+  errors.push(...validateAssistantQuestionIntent(draft));
   errors.push(...validateForbiddenInstructions(draft));
   errors.push(...validateMissionOwnership(draft));
 
@@ -1814,6 +1858,143 @@ function validateScenarioDraft(draft, knownWords, context = {}) {
     warnings,
     missingFields
   };
+}
+
+function validateMissionVocabularyCoverage(draft, knownWords, targetWords = []) {
+  const errors = [];
+  const conceptText = [
+    draft.topicFamily,
+    draft.topicTitle,
+    draft.topicBrief,
+    draft.learnerMission,
+    ...(Array.isArray(draft.conversationPlan)
+      ? draft.conversationPlan.flatMap((step) => [
+          step?.assistantMove,
+          step?.learnerTask,
+          step?.completionSignal
+        ])
+      : [])
+  ].join(" ");
+  const knownKeys = new Set(normalizeKnownWords(knownWords).map((word) => normalizeGreekWord(word.greek)));
+  const targetKeys = new Set(targetWords.map((word) => normalizeGreekWord(word)));
+
+  for (const requirement of scenarioConceptRequirements) {
+    if (!requirement.russianPattern.test(conceptText)) continue;
+    const hasConceptInDictionary = requirement.greekKeys.some((key) => knownKeys.has(key));
+    const hasConceptInTargets = requirement.greekKeys.some((key) => targetKeys.has(key));
+    const hasOrderWord = requirement.orderKeys.some((key) => knownKeys.has(key));
+
+    if (!hasConceptInDictionary) {
+      errors.push(
+        scenarioIssue({
+          code: "mission_key_word_not_in_dictionary",
+          path: "learnerMission",
+          message: `Миссия требует ${requirement.description}, но слово ${requirement.greekLabel} отсутствует в активном словаре.`,
+          suggestion: `Добавь ${requirement.greekLabel} в словарь или выбери тему с доступными напитками: καφέ, τσάι, νερό.`,
+          severity: "error"
+        })
+      );
+      continue;
+    }
+
+    if (!hasConceptInTargets) {
+      errors.push(
+        scenarioIssue({
+          code: "mission_key_word_not_in_target_words",
+          path: "targetWords",
+          message: `Миссия требует ${requirement.description}, но ${requirement.greekLabel} отсутствует в targetWords.`,
+          suggestion: `Добавь ${requirement.greekLabel} в targetWords или перепиши миссию без этого объекта.`,
+          severity: "error"
+        })
+      );
+    }
+
+    if (!hasOrderWord) {
+      errors.push(
+        scenarioIssue({
+          code: "mission_order_word_not_in_dictionary",
+          path: "learnerMission",
+          message: `Миссия требует заказать ${requirement.description}, но в словаре нет простого слова для просьбы, например θέλω.`,
+          suggestion: "Добавь простую форму просьбы в словарь или выбери миссию, которую можно выполнить текущими словами.",
+          severity: "error"
+        })
+      );
+    }
+  }
+
+  return errors;
+}
+
+function validateAssistantQuestionIntent(draft) {
+  const errors = [];
+  const plan = Array.isArray(draft.conversationPlan) ? draft.conversationPlan : [];
+
+  for (const [index, step] of plan.entries()) {
+    const question = cleanFieldText(step?.assistantQuestionGreek);
+    if (!question) continue;
+
+    const tokens = getNormalizedGreekTokens(question);
+    const questionPath = `conversationPlan[${index}].assistantQuestionGreek`;
+    if (hasWrongAssistantPerspective(tokens)) {
+      errors.push(
+        scenarioIssue({
+          code: "assistant_question_wrong_perspective",
+          path: questionPath,
+          message: "Греческий вопрос собеседника звучит так, будто собеседник выполняет действие ученика или говорит от его лица.",
+          suggestion: "Перепиши вопрос как приглашение или уточнение для ученика, например короткое приветствие или выбор напитка.",
+          severity: "error"
+        })
+      );
+      continue;
+    }
+
+    const expected = inferExpectedQuestionIntent(step, index);
+    const actual = classifyAssistantQuestionIntent(question);
+    if (expected && expected !== "closing" && actual === "closing") {
+      errors.push(
+        scenarioIssue({
+          code: "assistant_question_intent_mismatch",
+          path: questionPath,
+          message: "Реплика собеседника закрывает сцену там, где шаг требует действия ученика.",
+          suggestion: "Замени вопрос на функциональный запрос текущего шага.",
+          severity: "error"
+        })
+      );
+    }
+  }
+
+  return errors;
+}
+
+function hasWrongAssistantPerspective(tokens) {
+  if (tokens.some((token) => assistantWrongPerspectiveTokens.has(token))) return true;
+  return assistantWrongPerspectiveSequences.some((sequence) =>
+    sequence.every((token, offset) => tokens[offset] === token)
+  );
+}
+
+function inferExpectedQuestionIntent(step, index) {
+  const text = normalizeComparableText(
+    [step?.assistantMove, step?.learnerTask, step?.completionSignal].join(" ")
+  );
+  if (/поблагодар|попрощ|заверш/.test(text)) return "closing";
+  if (/выбрать|выбор|уточн|напит|кофе|чай|вино|воду|колич/.test(text)) return "choice_or_detail";
+  if (index === 0 || /поздор|начать|открыть/.test(text)) return "opening";
+  if (/подтверд|да|нет/.test(text)) return "confirmation";
+  return "";
+}
+
+function classifyAssistantQuestionIntent(question) {
+  const tokens = getNormalizedGreekTokens(question);
+  const tokenSet = new Set(tokens);
+  if (tokenSet.has("ευχαριστω")) return "closing";
+  if (tokenSet.has("η") || tokenSet.has("ή")) return "choice";
+  if (tokenSet.has("ναι") || tokenSet.has("οχι")) return "confirmation";
+  if (tokenSet.has("ποσο") || tokenSet.has("που") || tokenSet.has("τι")) return "detail";
+  if (tokenSet.has("γεια") || tokenSet.has("καλημερα") || tokenSet.has("καλησπερα")) {
+    return "opening";
+  }
+  return "neutral";
 }
 
 function validateGreekLine(text, path, vocabulary) {
@@ -2172,13 +2353,28 @@ async function evaluateScenarioProgress({ scenario, currentStepIndex, transcript
   const schema = {
     type: "object",
     additionalProperties: false,
-    required: ["completesCurrentStep", "answerType", "reason"],
+    required: [
+      "completesCurrentStep",
+      "answerType",
+      "deviationType",
+      "shouldReanchor",
+      "reanchorQuestion",
+      "partialCredit",
+      "reason"
+    ],
     properties: {
       completesCurrentStep: { type: "boolean" },
       answerType: {
         type: "string",
         enum: ["answers_current_step", "side_question", "off_topic", "unclear"]
       },
+      deviationType: {
+        type: "string",
+        enum: ["none", "side_question", "off_topic", "unclear", "poor_asr"]
+      },
+      shouldReanchor: { type: "boolean" },
+      reanchorQuestion: { type: "string" },
+      partialCredit: { type: "number", minimum: 0, maximum: 1 },
       reason: { type: "string" }
     }
   };
@@ -2195,6 +2391,10 @@ async function evaluateScenarioProgress({ scenario, currentStepIndex, transcript
     "If the learner repeats an answer from an earlier step while the current step asks something else, mark it incomplete.",
     "On the last planned step, be permissive: any clear answer to the current question, thanks, or farewell completes the scenario.",
     "If the learner asks a side question, mark it incomplete with answerType side_question.",
+    "Set deviationType to none only when the utterance answers the current step.",
+    "Set shouldReanchor true whenever the current step is not completed.",
+    "Set reanchorQuestion to the current character question when shouldReanchor is true, otherwise an empty string.",
+    "Set partialCredit from 0 to 1 for how much the utterance helps the current step; use 0 for unclear/off-topic.",
     "Write reason in short Russian."
   ].join("\n");
 
@@ -2498,41 +2698,23 @@ function buildRealtimeInstructions(scenario, knownWords) {
 }
 
 function normalizeConversationPlan(scenario, knownWords) {
-  const vocabulary = buildKnownGreekVocabulary(knownWords);
-  const fallbackPlan = buildFallbackConversationPlan(scenario, knownWords);
   const rawPlan = Array.isArray(scenario.conversationPlan) ? scenario.conversationPlan : [];
-  const normalizedPlan = rawPlan
-    .map((step, index) => normalizeConversationPlanStep(step, index, vocabulary, fallbackPlan))
+  if (!rawPlan.length) return buildFallbackConversationPlan(scenario, knownWords);
+  return rawPlan
+    .map((step) => normalizeConversationPlanStep(step))
     .filter(Boolean)
     .slice(0, 7);
-
-  const plan = normalizedPlan.length >= 4 ? normalizedPlan : fallbackPlan;
-  if (!plan[0]?.assistantQuestionGreek) {
-    plan[0].assistantQuestionGreek = buildSafeStarter(knownWords);
-  }
-  return plan;
 }
 
-function normalizeConversationPlanStep(step, index, allowed, fallbackPlan) {
+function normalizeConversationPlanStep(step) {
   if (!step || typeof step !== "object") return null;
-  const fallback = fallbackPlan[index] || fallbackPlan.at(-1);
-  const question = String(step.assistantQuestionGreek || "").trim();
-  const assistantQuestionGreek =
-    question && !getUnknownGreekWords(question, allowed).length
-      ? question
-      : fallback.assistantQuestionGreek;
 
   return {
-    assistantMove: planTextOrFallback(step.assistantMove, fallback.assistantMove),
-    assistantQuestionGreek,
-    learnerTask: planTextOrFallback(step.learnerTask, fallback.learnerTask),
-    completionSignal: planTextOrFallback(step.completionSignal, fallback.completionSignal)
+    assistantMove: cleanFieldText(step.assistantMove),
+    assistantQuestionGreek: cleanFieldText(step.assistantQuestionGreek),
+    learnerTask: cleanFieldText(step.learnerTask),
+    completionSignal: cleanFieldText(step.completionSignal)
   };
-}
-
-function planTextOrFallback(value, fallback) {
-  const text = String(value || "").trim();
-  return text || fallback;
 }
 
 function buildFallbackConversationPlan(scenario, knownWords) {
@@ -2628,6 +2810,9 @@ function buildSafeStarter(knownWords) {
     ["Γεια", "σου"],
     ["Γεια", "σας"],
     ["Καλημέρα"],
+    ["Καλησπέρα", "σας"],
+    ["Καλησπέρα"],
+    ["Παρακαλώ"],
     ["Τι", "κάνεις"],
     ["Πώς", "είσαι"]
   ];
@@ -2637,7 +2822,7 @@ function buildSafeStarter(knownWords) {
   if (starter) {
     return `${starter.map((part) => knownByKey.get(normalizeGreekWord(part))).join(" ")};`;
   }
-  return knownWords.slice(0, 4).map((word) => word.greek).join(" ");
+  return "";
 }
 
 function normalizeKnownWords(input) {
@@ -2777,16 +2962,29 @@ function formatRecentScenarioSummaries(limit = 8) {
     .join("\n");
 }
 
-function selectScenarioTopicFamily() {
+function selectScenarioTopicFamily(knownWords = []) {
   const usedFamilies = new Set(
     [...scenarioStore.values()]
       .map((lesson) => getScenarioTopicFamily(lesson.scenario?.topicTitle))
       .filter(Boolean)
   );
-  const unusedFamilies = scenarioTopicPool.filter((topic) => !usedFamilies.has(topic));
-  const choices = unusedFamilies.length ? unusedFamilies : scenarioTopicPool;
+  const feasibleFamilies = scenarioTopicPool.filter((topic) =>
+    isTopicFamilyFeasible(topic, knownWords)
+  );
+  const pool = feasibleFamilies.length ? feasibleFamilies : scenarioTopicPool;
+  const unusedFamilies = pool.filter((topic) => !usedFamilies.has(topic));
+  const choices = unusedFamilies.length ? unusedFamilies : pool;
 
   return choices[crypto.randomInt(choices.length)];
+}
+
+function isTopicFamilyFeasible(topicFamily, knownWords = []) {
+  const text = cleanFieldText(topicFamily);
+  const knownKeys = new Set(normalizeKnownWords(knownWords).map((word) => normalizeGreekWord(word.greek)));
+  return scenarioConceptRequirements.every((requirement) => {
+    if (!requirement.russianPattern.test(text)) return true;
+    return requirement.greekKeys.some((key) => knownKeys.has(key));
+  });
 }
 
 function getScenarioTopicFamily(topicTitle) {
@@ -2798,6 +2996,12 @@ function clampInteger(value, min, max) {
   const number = Number.parseInt(value, 10);
   if (!Number.isFinite(number)) return min;
   return Math.min(max, Math.max(min, number));
+}
+
+function clampProgressCredit(value) {
+  const number = Number.parseFloat(value);
+  if (!Number.isFinite(number)) return 0;
+  return Math.min(1, Math.max(0, number));
 }
 
 function clampNumber(value, fallback, min, max) {

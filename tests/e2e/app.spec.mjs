@@ -82,6 +82,8 @@ test("создает сценарий, показывает план и пере
   await expect(page.locator("#assistantTranscript")).toHaveText("γεια σου;");
   await expect(page.locator("#targetWordsList")).toContainText("τσάι");
   await expect(page.locator("#learnerChecklist li")).toHaveCount(4);
+  await expect(page.locator("#currentStepTitle")).toHaveText("Текущий шаг: 1 из 4");
+  await expect(page.locator("#currentStepQuestion")).toHaveText("γεια σου;");
   await expect(page.locator("#generationStatus")).toHaveText("Сценарий готов");
   await expect(page.getByText("Собеседник: Мария, бариста")).toBeVisible();
 
@@ -143,6 +145,10 @@ function createMockOpenAiServer() {
         output_text: JSON.stringify({
           completesCurrentStep: true,
           answerType: "answers_current_step",
+          deviationType: "none",
+          shouldReanchor: false,
+          reanchorQuestion: "",
+          partialCredit: 1,
           reason: "Ответ закрывает шаг."
         })
       });
