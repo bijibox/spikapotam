@@ -26,6 +26,9 @@ npm run dev
 ```bash
 HOST=127.0.0.1
 PORT=5173
+TRANSLATION_MODEL=gpt-5.4-mini
+TRANSLATION_REASONING_EFFORT=none
+TRANSLATION_MAX_OUTPUT_TOKENS=160
 ```
 
 API key используется только сервером. Браузер не получает ключ.

@@ -17,6 +17,11 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY || "";
 const OPENAI_BASE_URL = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
 const SCENARIO_MODEL = process.env.SCENARIO_MODEL || "gpt-5.5";
 const SCENARIO_REASONING_EFFORT = process.env.SCENARIO_REASONING_EFFORT || "medium";
+const TRANSLATION_MODEL = process.env.TRANSLATION_MODEL || "gpt-5.4-mini";
+const TRANSLATION_REASONING_EFFORT =
+  process.env.TRANSLATION_REASONING_EFFORT ?? "none";
+const TRANSLATION_MAX_OUTPUT_TOKENS =
+  Number.parseInt(process.env.TRANSLATION_MAX_OUTPUT_TOKENS || "160", 10) || 160;
 const REALTIME_MODEL = process.env.REALTIME_MODEL || "gpt-realtime-2";
 const REALTIME_TRANSCRIPTION_MODEL =
   process.env.REALTIME_TRANSCRIPTION_MODEL || "gpt-realtime-whisper";
@@ -759,28 +764,33 @@ async function importWordsWithSpikapotam(text, knownWords) {
 }
 
 async function translateWithSpikapotam(text) {
+  const body = {
+    model: TRANSLATION_MODEL,
+    ...(TRANSLATION_REASONING_EFFORT
+      ? { reasoning: { effort: TRANSLATION_REASONING_EFFORT } }
+      : {}),
+    max_output_tokens: TRANSLATION_MAX_OUTPUT_TOKENS,
+    input: [
+      {
+        role: "system",
+        content: [
+          "You are Spikapotam, a Greek-to-Russian translation assistant.",
+          "Translate the Greek text into natural Russian.",
+          "Return only the translation text.",
+          "Keep it concise and faithful. Do not add explanations."
+        ].join("\n")
+      },
+      { role: "user", content: text }
+    ]
+  };
+
   const response = await fetch(`${OPENAI_BASE_URL}/responses`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${OPENAI_API_KEY}`,
       "Content-Type": "application/json"
     },
-    body: JSON.stringify({
-      model: SCENARIO_MODEL,
-      reasoning: { effort: SCENARIO_REASONING_EFFORT },
-      input: [
-        {
-          role: "system",
-          content: [
-            "You are Spikapotam, a Greek-to-Russian translation assistant.",
-            "Translate the Greek text into natural Russian.",
-            "Return only the translation text.",
-            "Keep it concise and faithful. Do not add explanations."
-          ].join("\n")
-        },
-        { role: "user", content: text }
-      ]
-    })
+    body: JSON.stringify(body)
   });
 
   const data = await response.json().catch(async () => ({
