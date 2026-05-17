@@ -44,6 +44,7 @@ const COPY = {
 };
 
 const EMPTY_TRANSCRIPT = "Ожидает реплику";
+const REALTIME_RESPONSE_TIMEOUT_MS = 90_000;
 
 const state = {
   words: [],
@@ -51,6 +52,19 @@ const state = {
   pc: null,
   dc: null,
   localStream: null,
+  creatingScenario: false,
+  startingRealtime: false,
+  loadingDictionary: false,
+  importingWords: false,
+  translatingAssistant: false,
+  translatingJournalEntryIds: new Set(),
+  removingWordKeys: new Set(),
+  modelRequestCount: 0,
+  realtimeSessionSerial: 0,
+  realtimeResponseInFlight: false,
+  activeRealtimeResponseId: "",
+  realtimeResponseQueue: [],
+  realtimeResponseTimer: null,
   responseMeta: new Map(),
   journalEntries: new Map(),
   audioEntries: new Map(),
@@ -78,6 +92,7 @@ function bindEvents() {
   els.startButton.addEventListener("click", startRealtime);
   els.stopButton.addEventListener("click", stopRealtime);
   els.clearFeedbackButton.addEventListener("click", () => {
+    if (isModelBusy()) return;
     els.feedbackList.replaceChildren();
     state.journalEntries.clear();
     state.audioEntries.clear();
@@ -85,11 +100,112 @@ function bindEvents() {
     state.reviewEntries.clear();
     state.pendingReviewEntryIds = [];
   });
-  els.resetWordsButton.addEventListener("click", loadDictionary);
+  els.resetWordsButton.addEventListener("click", () => loadDictionary());
   els.addWordButton.addEventListener("click", addWordsFromImport);
   els.translateAssistantButton.addEventListener("click", toggleAssistantTranslation);
   els.wordImportInput.addEventListener("keydown", submitWordOnShortcut);
+  els.wordImportInput.addEventListener("input", syncControls);
   els.wordSearchInput.addEventListener("input", renderWords);
+  syncControls();
+}
+
+function hasRealtimeSession() {
+  return Boolean(state.pc || state.dc || state.localStream);
+}
+
+function isRealtimeResponseBusy() {
+  return Boolean(
+    state.realtimeResponseInFlight ||
+      state.activeRealtimeResponseId ||
+      state.realtimeResponseQueue.length
+  );
+}
+
+function isModelBusy() {
+  return state.modelRequestCount > 0 || isRealtimeResponseBusy();
+}
+
+async function withModelRequest(task) {
+  state.modelRequestCount += 1;
+  syncControls();
+  try {
+    return await task();
+  } finally {
+    state.modelRequestCount = Math.max(0, state.modelRequestCount - 1);
+    syncControls();
+  }
+}
+
+function syncControls() {
+  const modelBusy = isModelBusy();
+  const realtimeActive = hasRealtimeSession();
+  const assistantText = els.assistantTranscript.textContent.trim();
+  const canTranslateAssistant = hasAssistantText(assistantText);
+
+  els.newConversationButton.disabled =
+    state.creatingScenario || state.startingRealtime || modelBusy;
+  els.newConversationButton.setAttribute("aria-busy", String(state.creatingScenario));
+  els.newConversationButton.textContent = state.creatingScenario
+    ? "Создание"
+    : COPY.buttons.createScenario;
+
+  els.startButton.disabled = state.startingRealtime || realtimeActive || modelBusy;
+  els.startButton.setAttribute("aria-busy", String(state.startingRealtime));
+  els.startButton.textContent = state.startingRealtime
+    ? COPY.status.connecting
+    : COPY.buttons.startPractice;
+
+  els.stopButton.disabled = !(state.startingRealtime || realtimeActive);
+  els.clearFeedbackButton.disabled = modelBusy;
+
+  els.resetWordsButton.disabled = state.loadingDictionary || state.importingWords || modelBusy;
+  els.resetWordsButton.setAttribute("aria-busy", String(state.loadingDictionary));
+  els.resetWordsButton.textContent = state.loadingDictionary ? "Обновление" : "Обновить список";
+
+  els.addWordButton.disabled =
+    state.importingWords || state.loadingDictionary || modelBusy || !els.wordImportInput.value.trim();
+  els.addWordButton.setAttribute("aria-busy", String(state.importingWords));
+  els.addWordButton.textContent = state.importingWords ? "Добавление" : COPY.buttons.addWords;
+
+  els.translateAssistantButton.disabled =
+    state.translatingAssistant || modelBusy || !canTranslateAssistant;
+  els.translateAssistantButton.setAttribute("aria-busy", String(state.translatingAssistant));
+  if (state.translatingAssistant) {
+    els.translateAssistantButton.textContent = "Перевожу";
+  } else {
+    els.translateAssistantButton.textContent = els.assistantTranslation.hidden
+      ? COPY.buttons.showTranslation
+      : COPY.buttons.hideTranslation;
+  }
+
+  syncJournalTranslationButtons(modelBusy);
+  syncWordRemoveButtons(modelBusy);
+}
+
+function syncJournalTranslationButtons(modelBusy = isModelBusy()) {
+  for (const entry of state.journalEntries.values()) {
+    if (!entry.translateButton) continue;
+    const translating = state.translatingJournalEntryIds.has(entry.id);
+    entry.translateButton.disabled =
+      translating || modelBusy || !hasTranslatableText(entry.text);
+    entry.translateButton.setAttribute("aria-busy", String(translating));
+    if (translating) {
+      entry.translateButton.textContent = "Перевожу";
+    } else {
+      entry.translateButton.textContent = entry.translationNode.hidden
+        ? COPY.buttons.showTranslation
+        : COPY.buttons.hideTranslation;
+    }
+  }
+}
+
+function syncWordRemoveButtons(modelBusy = isModelBusy()) {
+  const dictionaryBusy = state.loadingDictionary || state.importingWords || modelBusy;
+  for (const button of els.wordsList.querySelectorAll("[data-word-key]")) {
+    const removing = state.removingWordKeys.has(button.dataset.wordKey);
+    button.disabled = dictionaryBusy || removing;
+    button.setAttribute("aria-busy", String(removing));
+  }
 }
 
 async function refreshStatus() {
@@ -103,12 +219,18 @@ async function refreshStatus() {
   }
 }
 
-async function createScenario() {
-  stopRealtime();
-  setBusy(els.newConversationButton, true, "Создание");
+async function createScenario(options = {}) {
+  const { stopActiveSession = true, allowWhileStarting = false } = options;
+  if (state.creatingScenario || (!allowWhileStarting && state.startingRealtime) || isModelBusy()) {
+    return false;
+  }
+
+  state.creatingScenario = true;
+  syncControls();
+  if (stopActiveSession) stopRealtime();
   try {
     const payload = { knownWords: state.words };
-    const result = await postJson("/api/scenario", payload);
+    const result = await withModelRequest(() => postJson("/api/scenario", payload));
     state.scenario = result;
     resetPlanProgress(result.scenario);
     renderScenario(result.scenario);
@@ -116,10 +238,13 @@ async function createScenario() {
       "Сценарий",
       `${result.scenario.topicTitle}\nСобеседник: ${result.scenario.characterName}, ${result.scenario.characterRole}`
     );
+    return true;
   } catch (error) {
     addFeedback("Не удалось создать сценарий", error.message, "error");
+    return false;
   } finally {
-    setBusy(els.newConversationButton, false, COPY.buttons.createScenario);
+    state.creatingScenario = false;
+    syncControls();
   }
 }
 
@@ -193,14 +318,30 @@ function getPlanStepStatus(index, totalSteps) {
 }
 
 async function startRealtime() {
+  if (state.startingRealtime || hasRealtimeSession() || isModelBusy()) return;
+
+  state.startingRealtime = true;
+  const sessionSerial = ++state.realtimeSessionSerial;
+  syncControls();
+
   if (!state.scenario) {
-    await createScenario();
-    if (!state.scenario) return;
+    const created = await createScenario({
+      stopActiveSession: false,
+      allowWhileStarting: true
+    });
+    if (!created || !state.scenario || sessionSerial !== state.realtimeSessionSerial) {
+      state.startingRealtime = false;
+      syncControls();
+      return;
+    }
   }
 
-  setBusy(els.startButton, true, COPY.status.connecting);
   try {
+    resetRealtimeResponseState();
     const pc = new RTCPeerConnection();
+    state.pc = pc;
+    syncControls();
+
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
@@ -208,6 +349,13 @@ async function startRealtime() {
         autoGainControl: true
       }
     });
+    if (sessionSerial !== state.realtimeSessionSerial) {
+      stream.getTracks().forEach((track) => track.stop());
+      pc.close();
+      return;
+    }
+
+    state.localStream = stream;
     stream.getTracks().forEach((track) => pc.addTrack(track, stream));
     pc.addEventListener("track", (event) => {
       els.remoteAudio.srcObject = event.streams[0];
@@ -215,43 +363,55 @@ async function startRealtime() {
     pc.addEventListener("connectionstatechange", () => updateConnectionState(pc.connectionState));
 
     const dc = pc.createDataChannel("oai-events");
+    state.dc = dc;
     dc.addEventListener("open", () => {
+      if (sessionSerial !== state.realtimeSessionSerial) return;
+      state.startingRealtime = false;
       els.voiceState.textContent = COPY.status.live;
-      els.stopButton.disabled = false;
       els.voiceOrbit.classList.add("is-live");
       sendInitialGreeting();
+      syncControls();
     });
     dc.addEventListener("message", handleRealtimeMessage);
     dc.addEventListener("close", () => updateConnectionState("closed"));
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    const response = await fetch(`/api/realtime/session/${encodeURIComponent(state.scenario.id)}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/sdp" },
-      body: offer.sdp
+    const answerSdp = await withModelRequest(async () => {
+      const response = await fetch(`/api/realtime/session/${encodeURIComponent(state.scenario.id)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/sdp" },
+        body: offer.sdp
+      });
+      if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        throw new Error(detail.error || response.statusText);
+      }
+      return response.text();
     });
-    if (!response.ok) {
-      const detail = await response.json().catch(() => ({}));
-      throw new Error(detail.error || response.statusText);
-    }
+    if (sessionSerial !== state.realtimeSessionSerial) return;
+
     await pc.setRemoteDescription({
       type: "answer",
-      sdp: await response.text()
+      sdp: answerSdp
     });
-
-    state.pc = pc;
-    state.dc = dc;
-    state.localStream = stream;
   } catch (error) {
-    stopRealtime();
-    addFeedback("Голосовая тренировка", error.message, "error");
+    if (sessionSerial === state.realtimeSessionSerial) {
+      stopRealtime();
+      addFeedback("Голосовая тренировка", error.message, "error");
+    }
   } finally {
-    setBusy(els.startButton, false, COPY.buttons.startPractice);
+    if (sessionSerial === state.realtimeSessionSerial) {
+      state.startingRealtime = false;
+    }
+    syncControls();
   }
 }
 
 function stopRealtime() {
+  state.realtimeSessionSerial += 1;
+  state.startingRealtime = false;
+  resetRealtimeResponseState();
   if (state.dc) state.dc.close();
   if (state.pc) state.pc.close();
   if (state.localStream) {
@@ -260,13 +420,16 @@ function stopRealtime() {
   state.dc = null;
   state.pc = null;
   state.localStream = null;
-  els.stopButton.disabled = true;
+  state.pendingReviewEntryIds = [];
   els.voiceState.textContent = COPY.status.inactive;
   els.voiceOrbit.classList.remove("is-live");
+  syncControls();
 }
 
 function updateConnectionState(connectionState) {
-  void connectionState;
+  if (connectionState === "failed" || connectionState === "closed") {
+    stopRealtime();
+  }
 }
 
 function sendInitialGreeting() {
@@ -297,6 +460,7 @@ function handleRealtimeMessage(message) {
   }
 
   if (event.type === "response.created" && event.response?.id) {
+    markRealtimeResponseCreated(event.response.id);
     const metadata = { ...(event.response.metadata || {}) };
     if (
       !metadata.journalEntryId &&
@@ -343,11 +507,12 @@ function handleRealtimeMessage(message) {
 
   if (event.type === "response.done") {
     captureResponseDone(event);
+    finishRealtimeResponse(event.response?.id || "");
     els.voiceState.textContent = COPY.status.live;
   }
 
   if (event.type === "error") {
-    addFeedback("Голосовая тренировка", event.error?.message || JSON.stringify(event.error), "error");
+    handleRealtimeError(event);
   }
 }
 
@@ -384,12 +549,14 @@ async function updatePlanProgressFromLearner(transcript, journalEntryId) {
   const serial = ++state.planProgressSerial;
   const currentStepIndex = Math.min(state.planStepIndex, plan.length - 1);
   try {
-    const progress = await postJson("/api/scenario/progress", {
-      scenarioId,
-      currentStepIndex,
-      transcript,
-      recentDialogue: buildRecentDialogueContext()
-    });
+    const progress = await withModelRequest(() =>
+      postJson("/api/scenario/progress", {
+        scenarioId,
+        currentStepIndex,
+        transcript,
+        recentDialogue: buildRecentDialogueContext()
+      })
+    );
     if (serial !== state.planProgressSerial) return;
     applyPlanProgress(progress);
   } catch (error) {
@@ -421,30 +588,34 @@ function applyPlanProgress(progress) {
 
 function requestCorrection(transcript, queuedWords, journalEntryId) {
   const allowedWords = state.words.map((word) => word.greek).join(", ");
-  const sent = sendRealtimeEvent({
-    type: "response.create",
-    response: {
-      conversation: "none",
-      metadata: { kind: "learner_review", journalEntryId },
-      output_modalities: ["text"],
-      instructions: [
-        "Ты строгий преподаватель греческого.",
-        "Ответь только по-русски и только текстом.",
-        `Фраза пользователя: ${transcript || "(нет распознанного текста)"}`,
-        `Новые слова ждут добавления в словарь: ${queuedWords.length ? queuedWords.join(", ") : "нет"}`,
-        `Текущий словарь пользователя: ${allowedWords}`,
-        "Не считай новое слово ошибкой только потому, что оно новое.",
-        "Проверь грамматику, форму, порядок слов и естественность.",
-        "Сделай разбор в коротких строках с полными формулировками без сокращений, символа | и многоточий.",
-        "Не добавляй вводные фразы вроде «Сейчас разберу» или «Давай проверим».",
-        "Начинай сразу с первого полезного заголовка.",
-        "Используй такие заголовки, когда они уместны: Что получилось, Что исправить, Как лучше сказать, Почему так.",
-        "Если ошибок нет, прямо скажи, что фраза звучит естественно.",
-        "Греческий вариант в строке Как лучше сказать должен использовать текущий словарь."
-      ].join("\n")
+  sendRealtimeEvent(
+    {
+      type: "response.create",
+      response: {
+        conversation: "none",
+        metadata: { kind: "learner_review", journalEntryId },
+        output_modalities: ["text"],
+        instructions: [
+          "Ты строгий преподаватель греческого.",
+          "Ответь только по-русски и только текстом.",
+          `Фраза пользователя: ${transcript || "(нет распознанного текста)"}`,
+          `Новые слова ждут добавления в словарь: ${queuedWords.length ? queuedWords.join(", ") : "нет"}`,
+          `Текущий словарь пользователя: ${allowedWords}`,
+          "Не считай новое слово ошибкой только потому, что оно новое.",
+          "Проверь грамматику, форму, порядок слов и естественность.",
+          "Сделай разбор в коротких строках с полными формулировками без сокращений, символа | и многоточий.",
+          "Не добавляй вводные фразы вроде «Сейчас разберу» или «Давай проверим».",
+          "Начинай сразу с первого полезного заголовка.",
+          "Используй такие заголовки, когда они уместны: Что получилось, Что исправить, Как лучше сказать, Почему так.",
+          "Если ошибок нет, прямо скажи, что фраза звучит естественно.",
+          "Греческий вариант в строке Как лучше сказать должен использовать текущий словарь."
+        ].join("\n")
+      }
+    },
+    {
+      onSend: () => state.pendingReviewEntryIds.push(journalEntryId)
     }
-  });
-  if (sent) state.pendingReviewEntryIds.push(journalEntryId);
+  );
 }
 
 function requestGreekReply() {
@@ -592,10 +763,102 @@ function formatLastPlanProgress() {
   ].join("\n");
 }
 
-function sendRealtimeEvent(event) {
+function sendRealtimeEvent(event, options = {}) {
   if (!state.dc || state.dc.readyState !== "open") return false;
+  if (event.type === "response.create") {
+    state.realtimeResponseQueue.push({
+      event,
+      onSend: options.onSend || null
+    });
+    flushRealtimeResponseQueue();
+    syncControls();
+    return true;
+  }
+
   state.dc.send(JSON.stringify(event));
   return true;
+}
+
+function flushRealtimeResponseQueue() {
+  if (state.realtimeResponseInFlight || !state.realtimeResponseQueue.length) {
+    syncControls();
+    return;
+  }
+
+  if (!state.dc || state.dc.readyState !== "open") {
+    state.realtimeResponseQueue = [];
+    syncControls();
+    return;
+  }
+
+  const next = state.realtimeResponseQueue.shift();
+  state.realtimeResponseInFlight = true;
+  state.activeRealtimeResponseId = "";
+  armRealtimeResponseTimer();
+
+  try {
+    state.dc.send(JSON.stringify(next.event));
+    if (next.onSend) next.onSend();
+  } catch (error) {
+    clearRealtimeResponseTimer();
+    state.realtimeResponseInFlight = false;
+    addFeedback("Голосовая тренировка", error.message, "error");
+  } finally {
+    syncControls();
+  }
+}
+
+function markRealtimeResponseCreated(responseId) {
+  state.realtimeResponseInFlight = true;
+  state.activeRealtimeResponseId = responseId || state.activeRealtimeResponseId;
+  armRealtimeResponseTimer();
+  syncControls();
+}
+
+function finishRealtimeResponse(responseId = "") {
+  if (responseId && state.activeRealtimeResponseId && responseId !== state.activeRealtimeResponseId) {
+    return;
+  }
+
+  clearRealtimeResponseTimer();
+  state.realtimeResponseInFlight = false;
+  state.activeRealtimeResponseId = "";
+  syncControls();
+  queueMicrotask(flushRealtimeResponseQueue);
+}
+
+function handleRealtimeError(event) {
+  const message = event.error?.message || JSON.stringify(event.error);
+  addFeedback("Голосовая тренировка", message, "error");
+  if (!/active response in progress/i.test(message)) {
+    finishRealtimeResponse();
+  }
+}
+
+function armRealtimeResponseTimer() {
+  clearRealtimeResponseTimer();
+  state.realtimeResponseTimer = setTimeout(() => {
+    addFeedback(
+      "Голосовая тренировка",
+      "Ответ модели не завершился вовремя, очередь запросов разблокирована.",
+      "warning"
+    );
+    finishRealtimeResponse();
+  }, REALTIME_RESPONSE_TIMEOUT_MS);
+}
+
+function clearRealtimeResponseTimer() {
+  if (!state.realtimeResponseTimer) return;
+  clearTimeout(state.realtimeResponseTimer);
+  state.realtimeResponseTimer = null;
+}
+
+function resetRealtimeResponseState() {
+  clearRealtimeResponseTimer();
+  state.realtimeResponseInFlight = false;
+  state.activeRealtimeResponseId = "";
+  state.realtimeResponseQueue = [];
+  syncControls();
 }
 
 function captureResponseDone(event) {
@@ -629,16 +892,19 @@ function setAssistantTranscript(text) {
     els.translateAssistantButton.textContent = COPY.buttons.showTranslation;
   }
 
-  els.translateAssistantButton.disabled = !hasAssistantText(value);
+  syncControls();
 }
 
 async function toggleAssistantTranslation() {
+  if (state.translatingAssistant || isModelBusy()) return;
+
   const source = els.assistantTranscript.textContent.trim();
   if (!hasAssistantText(source)) return;
 
   if (!els.assistantTranslation.hidden) {
     els.assistantTranslation.hidden = true;
     els.translateAssistantButton.textContent = COPY.buttons.showTranslation;
+    syncControls();
     return;
   }
 
@@ -647,9 +913,10 @@ async function toggleAssistantTranslation() {
     return;
   }
 
-  setBusy(els.translateAssistantButton, true, "Перевожу");
+  state.translatingAssistant = true;
+  syncControls();
   try {
-    const result = await postJson("/api/translate", { text: source });
+    const result = await withModelRequest(() => postJson("/api/translate", { text: source }));
     state.assistantTranslationSource = source;
     state.assistantTranslationText = result.translation || "";
     showAssistantTranslation();
@@ -657,14 +924,15 @@ async function toggleAssistantTranslation() {
     addFeedback("Перевод", error.message, "error");
     els.translateAssistantButton.textContent = COPY.buttons.showTranslation;
   } finally {
-    els.translateAssistantButton.disabled = !hasAssistantText(source);
+    state.translatingAssistant = false;
+    syncControls();
   }
 }
 
 function showAssistantTranslation() {
   els.assistantTranslation.textContent = state.assistantTranslationText || "";
   els.assistantTranslation.hidden = false;
-  els.translateAssistantButton.textContent = COPY.buttons.hideTranslation;
+  syncControls();
 }
 
 function hasAssistantText(text) {
@@ -894,20 +1162,21 @@ function updateJournalEntryText(entryId, text) {
     }
   }
 
-  if (entry.translateButton) {
-    entry.translateButton.disabled = !hasTranslatableText(value);
-  }
+  syncControls();
 }
 
 async function toggleJournalTranslation(entryId) {
   const entry = state.journalEntries.get(entryId);
   if (!entry || !entry.translateButton) return;
+  if (state.translatingJournalEntryIds.has(entryId) || isModelBusy()) return;
+
   const source = entry.text.trim();
   if (!hasTranslatableText(source)) return;
 
   if (!entry.translationNode.hidden) {
     entry.translationNode.hidden = true;
     entry.translateButton.textContent = COPY.buttons.showTranslation;
+    syncControls();
     return;
   }
 
@@ -916,10 +1185,10 @@ async function toggleJournalTranslation(entryId) {
     return;
   }
 
-  entry.translateButton.disabled = true;
-  entry.translateButton.textContent = "Перевожу";
+  state.translatingJournalEntryIds.add(entryId);
+  syncControls();
   try {
-    const result = await postJson("/api/translate", { text: source });
+    const result = await withModelRequest(() => postJson("/api/translate", { text: source }));
     entry.translationSource = source;
     entry.translationText = result.translation || "";
     showJournalTranslation(entry);
@@ -927,14 +1196,15 @@ async function toggleJournalTranslation(entryId) {
     addFeedback("Перевод", error.message, "error");
     entry.translateButton.textContent = COPY.buttons.showTranslation;
   } finally {
-    entry.translateButton.disabled = !hasTranslatableText(source);
+    state.translatingJournalEntryIds.delete(entryId);
+    syncControls();
   }
 }
 
 function showJournalTranslation(entry) {
   entry.translationNode.textContent = entry.translationText || "";
   entry.translationNode.hidden = false;
-  entry.translateButton.textContent = COPY.buttons.hideTranslation;
+  syncControls();
 }
 
 function ensureJournalReview(entry) {
@@ -1024,14 +1294,19 @@ function scrollJournalToBottom() {
 }
 
 async function addWordsFromImport() {
+  if (state.importingWords || state.loadingDictionary || isModelBusy()) return;
+
   const text = els.wordImportInput.value.trim();
   if (!text) return;
 
-  setBusy(els.addWordButton, true, "Добавление");
+  state.importingWords = true;
+  syncControls();
   try {
-    const result = await postJson("/api/words/import", {
-      text
-    });
+    const result = await withModelRequest(() =>
+      postJson("/api/words/import", {
+        text
+      })
+    );
     state.words = result.words || [];
     const added = result.added || [];
     if (added.length) {
@@ -1049,18 +1324,33 @@ async function addWordsFromImport() {
   } catch (error) {
     addFeedback("Активный словарь", error.message, "error");
   } finally {
-    setBusy(els.addWordButton, false, COPY.buttons.addWords);
+    state.importingWords = false;
+    syncControls();
   }
 }
 
 function submitWordOnShortcut(event) {
   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
     event.preventDefault();
+    if (state.importingWords || state.loadingDictionary || isModelBusy()) return;
     addWordsFromImport();
   }
 }
 
 async function removeWord(greek) {
+  const key = normalizeGreekWord(greek);
+  if (
+    !key ||
+    state.removingWordKeys.has(key) ||
+    state.loadingDictionary ||
+    state.importingWords ||
+    isModelBusy()
+  ) {
+    return;
+  }
+
+  state.removingWordKeys.add(key);
+  syncControls();
   try {
     const result = await postJson("/api/words/remove", { greek });
     state.words = result.words || [];
@@ -1068,6 +1358,9 @@ async function removeWord(greek) {
     syncRealtimeVocabulary();
   } catch (error) {
     addFeedback("Активный словарь", error.message, "error");
+  } finally {
+    state.removingWordKeys.delete(key);
+    syncControls();
   }
 }
 
@@ -1099,6 +1392,7 @@ function appendImportLines(words) {
   const current = els.wordImportInput.value.trimEnd();
   const next = words.join("\n");
   els.wordImportInput.value = current ? `${current}\n${next}` : next;
+  syncControls();
 }
 
 function renderWords() {
@@ -1121,15 +1415,21 @@ function renderWords() {
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = "×";
+    button.dataset.wordKey = normalizeGreekWord(word.greek);
     button.setAttribute("aria-label", `Удалить ${word.greek}`);
     button.addEventListener("click", () => removeWord(word.greek));
     copy.append(greek, russian);
     chip.append(copy, button);
     els.wordsList.append(chip);
   }
+  syncControls();
 }
 
 async function loadDictionary() {
+  if (state.loadingDictionary || state.importingWords || isModelBusy()) return false;
+
+  state.loadingDictionary = true;
+  syncControls();
   try {
     const result = await getJson("/api/words");
     state.words = result.words || [];
@@ -1141,6 +1441,9 @@ async function loadDictionary() {
     renderWords();
     addFeedback("Активный словарь", "Не удалось загрузить файл словаря.", "error");
     return false;
+  } finally {
+    state.loadingDictionary = false;
+    syncControls();
   }
 }
 
@@ -1184,10 +1487,4 @@ async function parseJsonResponse(response) {
     throw new Error(data.error || response.statusText);
   }
   return data;
-}
-
-function setBusy(button, busy, label) {
-  button.disabled = busy;
-  button.setAttribute("aria-busy", String(busy));
-  button.textContent = label;
 }
