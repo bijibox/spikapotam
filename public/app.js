@@ -50,6 +50,8 @@ const COPY = {
 
 const EMPTY_TRANSCRIPT = "Ожидает реплику";
 const REALTIME_RESPONSE_TIMEOUT_MS = 90_000;
+const UNCLEAR_REPLY_GREEK = "Δεν καταλαβαίνω.";
+const FIXED_ASSISTANT_WORDS = ["δεν", "καταλαβαίνω"];
 
 const state = {
   words: [],
@@ -575,6 +577,12 @@ async function handleUserTranscript(transcript) {
   if (!value) {
     els.userTranscript.textContent = EMPTY_TRANSCRIPT;
     addFeedback("Речь не распознана", "Повторите фразу ещё раз.", "warning");
+    addFeedback(
+      "Разбор преподавателя",
+      "Что получилось\nФраза плохо распознана.\nЧто исправить\nПовторите фразу ещё раз.",
+      "warning"
+    );
+    requestUnclearGreekReply();
     return;
   }
   if (state.scenarioFinished) {
@@ -585,22 +593,38 @@ async function handleUserTranscript(transcript) {
     addFeedback("Сценарий завершается", "Дождитесь финальной реплики собеседника.", "warning");
     return;
   }
+  const recognition = analyzeLearnerRecognition(value);
   const entry = addSpeechEntry("learner", value);
-  void updateSpokenWordCounts(value);
-  prefetchJournalTranslation(entry);
-  const unknown = getUnknownGreekWords(transcript);
-  const queued = queueUnknownWordsForImport(unknown);
+  if (recognition.poorlyRecognized) {
+    primePoorRecognitionReview(entry);
+  } else {
+    void updateSpokenWordCounts(value);
+    prefetchJournalTranslation(entry);
+  }
+  const queued = recognition.poorlyRecognized
+    ? []
+    : queueUnknownWordsForImport(recognition.unknownWords);
   if (queued.length) {
     setJournalNote(
       entry.id,
       `Новые слова перенесены в поле словаря: ${queued.join(", ")}`,
       "warning"
     );
+  } else if (recognition.poorlyRecognized) {
+    setJournalNote(entry.id, buildPoorRecognitionNote(recognition), "warning");
   }
-  requestCorrection(transcript, queued, entry.id);
+  requestCorrection(transcript, queued, entry.id, recognition);
+  if (recognition.poorlyRecognized) {
+    requestUnclearGreekReply();
+    return;
+  }
   const progress = await updatePlanProgressFromLearner(transcript, entry.id);
   if (isScenarioCompleteProgress(progress)) {
     requestFinalReply();
+    return;
+  }
+  if (progress?.answerType === "unclear") {
+    requestUnclearGreekReply();
     return;
   }
   requestGreekReply();
@@ -664,8 +688,9 @@ function isScenarioCompleteProgress(progress) {
   );
 }
 
-function requestCorrection(transcript, queuedWords, journalEntryId) {
+function requestCorrection(transcript, queuedWords, journalEntryId, recognition = null) {
   const allowedWords = state.words.map((word) => word.greek).join(", ");
+  const recognitionContext = formatRecognitionContext(recognition);
   sendRealtimeEvent(
     {
       type: "response.create",
@@ -678,8 +703,13 @@ function requestCorrection(transcript, queuedWords, journalEntryId) {
           "Ответь только по-русски и только текстом.",
           `Фраза пользователя: ${transcript || "(нет распознанного текста)"}`,
           `Новые слова ждут добавления в словарь: ${queuedWords.length ? queuedWords.join(", ") : "нет"}`,
+          recognitionContext,
           `Текущий словарь пользователя: ${allowedWords}`,
           "Не считай новое слово ошибкой только потому, что оно новое.",
+          "Не предлагай добавлять в словарь формы, которые выглядят как ошибки распознавания или несуществующие слова.",
+          recognition?.poorlyRecognized
+            ? "В интерфейсе уже добавлено: Что получилось / Фраза плохо распознана. Не противоречь этому и продолжи разбор с конкретным исправлением."
+            : "",
           "Проверь грамматику, форму, порядок слов и естественность.",
           "Сделай разбор в коротких строках с полными формулировками без сокращений, символа | и многоточий.",
           "Не добавляй вводные фразы вроде «Сейчас разберу» или «Давай проверим».",
@@ -687,13 +717,33 @@ function requestCorrection(transcript, queuedWords, journalEntryId) {
           "Используй такие заголовки, когда они уместны: Что получилось, Что исправить, Как лучше сказать, Почему так.",
           "Если ошибок нет, прямо скажи, что фраза звучит естественно.",
           "Греческий вариант в строке Как лучше сказать должен использовать текущий словарь."
-        ].join("\n")
+        ]
+          .filter(Boolean)
+          .join("\n")
       }
     },
     {
       onSend: () => state.pendingReviewEntryIds.push(journalEntryId)
     }
   );
+}
+
+function requestUnclearGreekReply() {
+  if (state.scenarioFinished || state.finalReplyRequested) return false;
+  return sendRealtimeEvent({
+    type: "response.create",
+    response: {
+      metadata: { kind: "greek_reply" },
+      output_modalities: ["audio"],
+      instructions: [
+        "Ученик сказал непонятную или плохо распознанную фразу.",
+        `Произнеси только эту греческую фразу: ${UNCLEAR_REPLY_GREEK}`,
+        "Эта фраза означает «Я не понимаю».",
+        "Не повторяй текущий вопрос в этой реплике.",
+        "Не произноси русский текст."
+      ].join("\n")
+    }
+  });
 }
 
 function requestGreekReply() {
@@ -1305,7 +1355,7 @@ function appendLearnerReview(id, delta, options = {}) {
 }
 
 function validateAssistantWords(transcript, entryId = "") {
-  const unknown = getUnknownGreekWords(transcript);
+  const unknown = getUnknownGreekWords(transcript, { allowFixedAssistantWords: true });
   if (!unknown.length) return;
   if (entryId) {
     setJournalNote(
@@ -1849,6 +1899,130 @@ function cleanTranscriptText(text) {
   return String(text || "").replace(/\s+/g, " ").trim();
 }
 
+function analyzeLearnerRecognition(text) {
+  const greekTokens = getGreekTokens(text);
+  const unknownWords = getUnknownGreekWords(text);
+  const unknownKeys = new Set(unknownWords.map((word) => normalizeGreekWord(word)));
+  const unknownTokenCount = greekTokens.filter((token) =>
+    unknownKeys.has(normalizeGreekWord(token))
+  ).length;
+  const closeMatches = unknownWords
+    .map((word) => ({ word, suggestion: findLikelyKnownGreekWord(word) }))
+    .filter((match) => match.suggestion);
+  const hasNonGreekLetters = /[A-Za-zА-Яа-яЁё]/u.test(text);
+  const allGreekTokensUnknown = greekTokens.length > 0 && unknownTokenCount === greekTokens.length;
+  const mostlyUnknownGreek =
+    greekTokens.length > 1 && unknownTokenCount / greekTokens.length >= 0.5;
+  const poorlyRecognized =
+    !greekTokens.length ||
+    hasNonGreekLetters ||
+    closeMatches.length > 0 ||
+    allGreekTokensUnknown ||
+    mostlyUnknownGreek;
+
+  return {
+    poorlyRecognized,
+    hasNonGreekLetters,
+    greekTokens,
+    unknownWords,
+    closeMatches
+  };
+}
+
+function getGreekTokens(text) {
+  return String(text || "").match(/[\u0370-\u03ff\u1f00-\u1fff]+/giu) || [];
+}
+
+function findLikelyKnownGreekWord(word) {
+  const normalized = normalizeGreekWord(word);
+  if (!normalized) return "";
+
+  let best = null;
+  for (const knownWord of state.words) {
+    const known = normalizeGreekWord(knownWord.greek);
+    if (!known || known === normalized) continue;
+    const threshold = getGreekEditDistanceThreshold(normalized, known);
+    if (!threshold || Math.abs(normalized.length - known.length) > threshold) continue;
+    if (normalized[0] !== known[0]) continue;
+
+    const distance = limitedEditDistance(normalized, known, threshold);
+    if (distance <= threshold && (!best || distance < best.distance)) {
+      best = { word: knownWord.greek, distance };
+    }
+  }
+
+  return best?.word || "";
+}
+
+function getGreekEditDistanceThreshold(left, right) {
+  const longest = Math.max(left.length, right.length);
+  if (longest < 3) return 0;
+  if (longest <= 5) return 1;
+  if (longest <= 8) return 2;
+  return 3;
+}
+
+function limitedEditDistance(left, right, limit) {
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+
+  for (let i = 1; i <= left.length; i += 1) {
+    const current = [i];
+    let rowMin = current[0];
+    for (let j = 1; j <= right.length; j += 1) {
+      const substitutionCost = left[i - 1] === right[j - 1] ? 0 : 1;
+      const value = Math.min(
+        previous[j] + 1,
+        current[j - 1] + 1,
+        previous[j - 1] + substitutionCost
+      );
+      current[j] = value;
+      rowMin = Math.min(rowMin, value);
+    }
+    if (rowMin > limit) return limit + 1;
+    previous = current;
+  }
+
+  return previous[right.length];
+}
+
+function buildPoorRecognitionNote(recognition) {
+  const closeMatches = recognition.closeMatches
+    .map((match) => `${match.word} → ${match.suggestion}`)
+    .join(", ");
+  if (closeMatches) {
+    return `Фраза плохо распознана. Подозрительные формы не перенесены в словарь: ${closeMatches}`;
+  }
+  return "Фраза плохо распознана. Новые слова не перенесены в словарь автоматически.";
+}
+
+function formatRecognitionContext(recognition) {
+  if (!recognition?.poorlyRecognized) {
+    return "Качество распознавания: фраза распознана достаточно ясно.";
+  }
+
+  const details = ["Качество распознавания: фраза плохо распознана."];
+  if (recognition.hasNonGreekLetters) {
+    details.push("В распознанном ответе есть не греческие буквы.");
+  }
+  if (recognition.closeMatches.length) {
+    details.push(
+      `Подозрительные формы похожи на слова из словаря: ${recognition.closeMatches
+        .map((match) => `${match.word} → ${match.suggestion}`)
+        .join(", ")}.`
+    );
+  }
+  if (recognition.unknownWords.length) {
+    details.push(`Неизвестные формы не добавлены в словарь: ${recognition.unknownWords.join(", ")}.`);
+  }
+  return details.join("\n");
+}
+
+function primePoorRecognitionReview(entry) {
+  ensureJournalReview(entry);
+  entry.reviewRaw = "Что получилось\nФраза плохо распознана.\n";
+  updateJournalReview(entry);
+}
+
 function uniqueStrings(values) {
   return [...new Set(values.map((value) => String(value || "").trim()).filter(Boolean))];
 }
@@ -1909,6 +2083,8 @@ function reviewHasCorrections(text) {
     /ошибку/u,
     /нестандартн/u,
     /не подходит/u,
+    /непонятн/u,
+    /плохо распознан/u,
     /нужно использовать/u,
     /нужно\s+(?:поставить|заменить|сказать|употребить|использовать)/u,
     /требует\s+(?:винительного|родительного|дательного|формы|падежа)/u
@@ -2029,6 +2205,7 @@ function queueUnknownWordsForImport(words) {
     const greek = String(word).trim();
     const normalized = normalizeGreekWord(greek);
     if (!normalized || known.has(normalized) || pending.has(normalized)) continue;
+    if (findLikelyKnownGreekWord(greek)) continue;
     pending.add(normalized);
     queued.push(greek);
   }
@@ -2137,9 +2314,14 @@ async function loadDictionary() {
   }
 }
 
-function getUnknownGreekWords(text) {
+function getUnknownGreekWords(text, options = {}) {
   const allowed = new Set(state.words.map((word) => normalizeGreekWord(word.greek)));
-  const tokens = text.match(/[\u0370-\u03ff\u1f00-\u1fff]+/giu) || [];
+  if (options.allowFixedAssistantWords) {
+    for (const word of FIXED_ASSISTANT_WORDS) {
+      allowed.add(normalizeGreekWord(word));
+    }
+  }
+  const tokens = getGreekTokens(text);
   const unknown = new Set();
   for (const token of tokens) {
     const normalized = normalizeGreekWord(token);

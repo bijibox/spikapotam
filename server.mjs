@@ -871,7 +871,10 @@ async function importWordsWithSpikapotam(text, knownWords) {
     "Write russian as a short Russian translation or gloss.",
     "Write tag as a short Russian category such as глагол, существительное, приветствие, вопрос, еда, место, фраза, имя, топоним.",
     "Do not include duplicates already present in the existing dictionary.",
-    "Do not invent entries that are not supported by the input text."
+    "Do not invent entries that are not supported by the input text.",
+    "Do not return misspelled, malformed, or nonexistent Greek forms as dictionary entries.",
+    "If the input looks like speech-recognition noise, return no words for the noisy forms.",
+    "For an obvious misspelling of a real Greek word, return only the standard dictionary form, and only if it is not already present in the existing dictionary."
   ].join("\n");
 
   const userPrompt = [
