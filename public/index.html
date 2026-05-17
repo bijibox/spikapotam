@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Spikapotam Greek Tutor</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">Spikapotam</p>
+        <h1>Греческий разговор</h1>
+      </div>
+      <div class="model-strip" aria-live="polite">
+        <span id="statusKey" class="status-pill status-wait">Spikapotam</span>
+        <span id="statusRealtime" class="status-pill status-wait">Голос</span>
+      </div>
+    </header>
+
+    <main class="app-shell">
+      <section class="conversation-panel" aria-labelledby="conversationTitle">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Тема и персонаж</p>
+            <h2 id="conversationTitle">Новый сценарий</h2>
+          </div>
+          <button id="newConversationButton" class="primary-button" type="button">Новый разговор</button>
+        </div>
+
+        <div class="scenario-grid">
+          <div class="scenario-block">
+            <span class="field-label">Персонаж</span>
+            <strong id="characterName">Еще не создан</strong>
+            <p id="characterRole">Сценарий появится после генерации.</p>
+          </div>
+          <div class="scenario-block">
+            <span class="field-label">Задача</span>
+            <strong id="topicTitle">Случайная тема</strong>
+            <p id="learnerMission">Spikapotam подготовит тему заранее.</p>
+          </div>
+        </div>
+
+        <div class="target-words-bar" aria-label="Целевые слова сценария">
+          <span class="field-label">Слова для этого разговора</span>
+          <div id="targetWordsList" class="target-words-list">
+            <span>После генерации появится короткий набор из общего словаря.</span>
+          </div>
+        </div>
+
+        <div class="voice-stage">
+          <div class="voice-orbit" aria-hidden="true">
+            <span>ε</span>
+          </div>
+          <div class="voice-copy">
+            <span class="field-label">Голосовая сессия</span>
+            <strong id="voiceState">Отключена</strong>
+            <p id="voiceDetail">Голосовой режим</p>
+          </div>
+          <div class="voice-actions">
+            <button id="startButton" class="primary-button" type="button">Микрофон</button>
+            <button id="stopButton" class="ghost-button" type="button" disabled>Стоп</button>
+          </div>
+        </div>
+
+        <div class="transcript-panel">
+          <div class="transcript-card">
+            <div class="transcript-head">
+              <span class="field-label">Персонаж</span>
+              <button id="translateAssistantButton" class="mini-button" type="button" disabled>Перевод</button>
+            </div>
+            <p id="assistantTranscript" class="live-text greek-text">...</p>
+            <p id="assistantTranslation" class="translation-text" hidden></p>
+          </div>
+          <div class="transcript-card">
+            <span class="field-label">Ученик</span>
+            <p id="userTranscript" class="live-text">...</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="feedback-panel" aria-labelledby="feedbackTitle">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Чат-монолог</p>
+            <h2 id="feedbackTitle">История</h2>
+          </div>
+          <button id="clearFeedbackButton" class="ghost-button" type="button">Очистить</button>
+        </div>
+        <div id="feedbackList" class="feedback-list" aria-live="polite"></div>
+      </section>
+
+      <aside class="words-panel" aria-labelledby="wordsTitle">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Греческие слова</p>
+            <h2 id="wordsTitle">Словарь · <span id="wordCount">0</span></h2>
+          </div>
+          <button id="resetWordsButton" class="ghost-button" type="button">Обновить</button>
+        </div>
+
+        <div class="word-form">
+          <textarea id="wordImportInput" class="word-import-textarea" placeholder="λέξεις" autocomplete="off"></textarea>
+          <button id="addWordButton" class="primary-button" type="button">Добавить</button>
+        </div>
+
+        <input id="wordSearchInput" class="search-input" type="search" placeholder="Поиск" autocomplete="off">
+        <div id="wordsList" class="words-list"></div>
+      </aside>
+    </main>
+
+    <audio id="remoteAudio" autoplay></audio>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

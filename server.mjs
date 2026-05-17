@@ -1,0 +1,775 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const publicDir = path.join(__dirname, "public");
+const dictionaryPath = path.join(__dirname, "data", "dictionary.json");
+
+await loadEnvFile(path.join(__dirname, ".env"));
+
+const HOST = process.env.HOST || "127.0.0.1";
+const PORT = Number.parseInt(process.env.PORT || "5173", 10);
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY || "";
+const OPENAI_BASE_URL = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
+const SCENARIO_MODEL = process.env.SCENARIO_MODEL || "gpt-5.5";
+const SCENARIO_REASONING_EFFORT = process.env.SCENARIO_REASONING_EFFORT || "medium";
+const REALTIME_MODEL = process.env.REALTIME_MODEL || "gpt-realtime-2";
+const REALTIME_TRANSCRIPTION_MODEL =
+  process.env.REALTIME_TRANSCRIPTION_MODEL || "gpt-realtime-whisper";
+const REALTIME_VOICE = process.env.REALTIME_VOICE || "marin";
+const SAFETY_IDENTIFIER =
+  process.env.OPENAI_SAFETY_IDENTIFIER ||
+  crypto.createHash("sha256").update("spikapotam-local-user").digest("hex");
+
+const jsonLimitBytes = 256 * 1024;
+const sdpLimitBytes = 2 * 1024 * 1024;
+const scenarioTtlMs = 90 * 60 * 1000;
+const scenarioStore = new Map();
+
+const mimeTypes = new Map([
+  [".html", "text/html; charset=utf-8"],
+  [".css", "text/css; charset=utf-8"],
+  [".js", "text/javascript; charset=utf-8"],
+  [".json", "application/json; charset=utf-8"],
+  [".svg", "image/svg+xml"],
+  [".png", "image/png"],
+  [".jpg", "image/jpeg"],
+  [".jpeg", "image/jpeg"],
+  [".webp", "image/webp"],
+  [".ico", "image/x-icon"]
+]);
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+
+    if (req.method === "GET" && url.pathname === "/api/status") {
+      sendJson(res, 200, {
+        ok: true,
+        hasOpenAIKey: Boolean(OPENAI_API_KEY),
+        assistantName: "Spikapotam"
+      });
+      return;
+    }
+
+    if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/favicon.ico") {
+      res.writeHead(204, { "Cache-Control": "public, max-age=86400" });
+      res.end();
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/words") {
+      sendJson(res, 200, { words: await readDictionary() });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/scenario") {
+      await handleScenario(req, res);
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/words/import") {
+      await handleWordImport(req, res);
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/words/remove") {
+      await handleWordRemove(req, res);
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/translate") {
+      await handleTranslation(req, res);
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname.startsWith("/api/realtime/session/")) {
+      const scenarioId = decodeURIComponent(url.pathname.split("/").pop() || "");
+      await handleRealtimeSession(req, res, scenarioId);
+      return;
+    }
+
+    if (req.method === "GET" || req.method === "HEAD") {
+      await serveStatic(req, res, url.pathname);
+      return;
+    }
+
+    sendJson(res, 405, { error: "Method not allowed" });
+  } catch (error) {
+    console.error(error);
+    sendJson(res, 500, {
+      error: "Internal server error",
+      detail: error instanceof Error ? error.message : String(error)
+    });
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  const hostLabel = HOST === "127.0.0.1" ? "localhost" : HOST;
+  console.log(`Spikapotam is running at http://${hostLabel}:${PORT}`);
+  if (!OPENAI_API_KEY) {
+    console.log("OPENAI_API_KEY is not set. Spikapotam calls will be disabled.");
+  }
+});
+
+async function loadEnvFile(envPath) {
+  try {
+    const content = await fs.readFile(envPath, "utf8");
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const match = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+      if (!match) continue;
+      const [, key, rawValue] = match;
+      if (process.env[key] !== undefined) continue;
+      const value = rawValue.trim().replace(/^["']|["']$/g, "");
+      process.env[key] = value;
+    }
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+}
+
+async function readDictionary() {
+  try {
+    const content = await fs.readFile(dictionaryPath, "utf8");
+    return normalizeKnownWords(JSON.parse(content));
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+    return [];
+  }
+}
+
+async function writeDictionary(words) {
+  const normalizedWords = normalizeKnownWords(words);
+  await fs.mkdir(path.dirname(dictionaryPath), { recursive: true });
+  await fs.writeFile(dictionaryPath, `${JSON.stringify(normalizedWords, null, 2)}\n`, "utf8");
+}
+
+function mergeDictionaryWords(existingWords, importedWords) {
+  const words = normalizeKnownWords(existingWords);
+  const seen = new Set(words.map((word) => normalizeGreekWord(word.greek)));
+  const added = [];
+
+  for (const word of normalizeKnownWords(importedWords)) {
+    const key = normalizeGreekWord(word.greek);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    words.unshift(word);
+    added.push(word);
+  }
+
+  return { added, words };
+}
+
+async function handleScenario(req, res) {
+  if (!OPENAI_API_KEY) {
+    sendJson(res, 401, {
+      error: "OPENAI_API_KEY is required to start Spikapotam."
+    });
+    return;
+  }
+
+  await readJson(req, jsonLimitBytes);
+  const knownWords = await readDictionary();
+  if (knownWords.length < 20) {
+    sendJson(res, 400, {
+      error: "Add at least 20 Greek words to the dictionary before starting a conversation."
+    });
+    return;
+  }
+
+  const scenario = await generateScenario(knownWords);
+  const id = crypto.randomUUID();
+  const createdAt = new Date().toISOString();
+  const lesson = {
+    id,
+    createdAt,
+    knownWords,
+    scenario,
+    realtimeInstructions: buildRealtimeInstructions(scenario, knownWords)
+  };
+
+  cleanupScenarioStore();
+  scenarioStore.set(id, lesson);
+
+  sendJson(res, 200, {
+    id,
+    createdAt,
+    source: {
+      assistant: "Spikapotam"
+    },
+    scenario
+  });
+}
+
+async function handleWordImport(req, res) {
+  if (!OPENAI_API_KEY) {
+    sendJson(res, 401, {
+      error: "OPENAI_API_KEY is required to use Spikapotam."
+    });
+    return;
+  }
+
+  const body = await readJson(req, jsonLimitBytes);
+  const text = String(body.text || "").trim();
+  const knownWords = await readDictionary();
+
+  if (!text) {
+    sendJson(res, 400, { error: "Сначала добавьте слова." });
+    return;
+  }
+
+  const importedWords = await importWordsWithSpikapotam(text, knownWords);
+  const { added, words } = mergeDictionaryWords(knownWords, importedWords);
+  await writeDictionary(words);
+
+  sendJson(res, 200, {
+    source: { assistant: "Spikapotam" },
+    added,
+    words
+  });
+}
+
+async function handleWordRemove(req, res) {
+  const body = await readJson(req, jsonLimitBytes);
+  const key = normalizeGreekWord(body.greek || body.word || "");
+  if (!key) {
+    sendJson(res, 400, { error: "Нет слова для удаления." });
+    return;
+  }
+
+  const words = await readDictionary();
+  const nextWords = words.filter((word) => normalizeGreekWord(word.greek) !== key);
+  await writeDictionary(nextWords);
+
+  sendJson(res, 200, { words: nextWords });
+}
+
+async function handleTranslation(req, res) {
+  if (!OPENAI_API_KEY) {
+    sendJson(res, 401, {
+      error: "OPENAI_API_KEY is required to use Spikapotam."
+    });
+    return;
+  }
+
+  const body = await readJson(req, jsonLimitBytes);
+  const text = String(body.text || "").trim();
+
+  if (!text || text === "...") {
+    sendJson(res, 400, { error: "Нет текста для перевода." });
+    return;
+  }
+
+  const translation = await translateWithSpikapotam(text);
+  sendJson(res, 200, {
+    source: { assistant: "Spikapotam" },
+    translation
+  });
+}
+
+async function handleRealtimeSession(req, res, scenarioId) {
+  if (!OPENAI_API_KEY) {
+    sendJson(res, 401, {
+      error: "OPENAI_API_KEY is required to start the voice session."
+    });
+    return;
+  }
+
+  cleanupScenarioStore();
+  const lesson = scenarioStore.get(scenarioId);
+  if (!lesson) {
+    sendJson(res, 404, {
+      error: "Scenario not found. Generate a new conversation before opening voice mode."
+    });
+    return;
+  }
+
+  const offerSdp = (await readRequestBody(req, sdpLimitBytes)).toString("utf8");
+  if (!offerSdp.includes("v=0")) {
+    sendJson(res, 400, { error: "Expected an SDP offer body." });
+    return;
+  }
+
+  const sessionConfig = {
+    type: "realtime",
+    model: REALTIME_MODEL,
+    output_modalities: ["audio"],
+    audio: {
+      input: {
+        transcription: {
+          model: REALTIME_TRANSCRIPTION_MODEL,
+          language: "el"
+        },
+        turn_detection: {
+          type: "semantic_vad",
+          eagerness: "medium",
+          create_response: false,
+          interrupt_response: true
+        }
+      },
+      output: {
+        voice: REALTIME_VOICE
+      }
+    },
+    reasoning: {
+      effort: "medium"
+    },
+    instructions: lesson.realtimeInstructions
+  };
+
+  const form = new FormData();
+  form.set("sdp", offerSdp);
+  form.set("session", JSON.stringify(sessionConfig));
+
+  const response = await fetch(`${OPENAI_BASE_URL}/realtime/calls`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${OPENAI_API_KEY}`,
+      "OpenAI-Safety-Identifier": SAFETY_IDENTIFIER
+    },
+    body: form
+  });
+
+  const responseText = await response.text();
+  if (!response.ok) {
+    console.error(
+      `Voice session creation failed with ${response.status}: ${safeErrorText(responseText)}`
+    );
+    sendJson(res, response.status, {
+      error: "Failed to create voice session.",
+      detail: safeErrorText(responseText)
+    });
+    return;
+  }
+
+  res.writeHead(200, {
+    "Content-Type": "application/sdp",
+    "Cache-Control": "no-store"
+  });
+  res.end(responseText);
+}
+
+async function generateScenario(knownWords) {
+  const schema = {
+    type: "object",
+    additionalProperties: false,
+    required: [
+      "topicTitle",
+      "topicBrief",
+      "characterName",
+      "characterRole",
+      "characterPersonality",
+      "learnerMission",
+      "starterGreek",
+      "targetWords",
+      "difficulty"
+    ],
+    properties: {
+      topicTitle: { type: "string" },
+      topicBrief: { type: "string" },
+      characterName: { type: "string" },
+      characterRole: { type: "string" },
+      characterPersonality: { type: "string" },
+      learnerMission: { type: "string" },
+      starterGreek: { type: "string" },
+      targetWords: {
+        type: "array",
+        minItems: 8,
+        maxItems: 18,
+        items: { type: "string" }
+      },
+      difficulty: {
+        type: "string",
+        enum: ["easy", "medium"]
+      }
+    }
+  };
+
+  const seed = crypto.randomBytes(8).toString("hex");
+  const wordLines = knownWords.map((word) => `${word.greek} — ${word.russian}`).join("\n");
+  const systemPrompt = [
+    "You generate a pre-planned voice lesson scenario for a Russian-speaking learner practicing Greek.",
+    "Return strictly valid JSON matching the schema.",
+    "The scenario must be random and concrete: choose a fresh everyday topic and a distinct fictional character.",
+    "All fields except starterGreek and targetWords must be written in Russian.",
+    "starterGreek must be a short natural Greek opening line.",
+    "starterGreek and targetWords may use only exact Greek words from the known-word list.",
+    "The vocabulary constrains the fictional character, not the learner.",
+    "Do not introduce Greek vocabulary outside the known-word list for the character."
+  ].join("\n");
+
+  const userPrompt = [
+    `Random seed: ${seed}`,
+    "Known Greek words with Russian glosses:",
+    wordLines,
+    "",
+    "Create one scenario for a 3-5 minute strict speaking drill.",
+    "The learner mission should encourage known words, but the learner may answer freely.",
+    "Keep the scenario practical for A1-A2 Greek."
+  ].join("\n");
+
+  const response = await fetch(`${OPENAI_BASE_URL}/responses`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${OPENAI_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      model: SCENARIO_MODEL,
+      reasoning: { effort: SCENARIO_REASONING_EFFORT },
+      input: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt }
+      ],
+      text: {
+        format: {
+          type: "json_schema",
+          name: "greek_lesson_scenario",
+          strict: true,
+          schema
+        }
+      }
+    })
+  });
+
+  const data = await response.json().catch(async () => ({
+    raw: await response.text()
+  }));
+  if (!response.ok) {
+    throw new Error(`Scenario generation failed: ${safeErrorText(JSON.stringify(data))}`);
+  }
+
+  const text = extractResponseText(data);
+  const scenario = JSON.parse(text);
+  const allowed = new Set(knownWords.map((word) => normalizeGreekWord(word.greek)));
+  const unknownStarterWords = getUnknownGreekWords(scenario.starterGreek, allowed);
+  if (unknownStarterWords.length) {
+    scenario.starterGreek = buildSafeStarter(knownWords);
+    scenario.validationNote =
+      "Starter line was simplified locally because it contained a word outside the dictionary.";
+  }
+  scenario.targetWords = scenario.targetWords.filter((word) =>
+    allowed.has(normalizeGreekWord(word))
+  );
+  if (scenario.targetWords.length < 8) {
+    scenario.targetWords = knownWords.slice(0, 12).map((word) => word.greek);
+  }
+
+  return scenario;
+}
+
+async function importWordsWithSpikapotam(text, knownWords) {
+  const schema = {
+    type: "object",
+    additionalProperties: false,
+    required: ["words"],
+    properties: {
+      words: {
+        type: "array",
+        maxItems: 120,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["greek", "russian", "tag"],
+          properties: {
+            greek: { type: "string" },
+            russian: { type: "string" },
+            tag: { type: "string" }
+          }
+        }
+      }
+    }
+  };
+
+  const existingLines = knownWords
+    .map((word) => `${word.greek} — ${word.russian || ""} — ${word.tag || ""}`)
+    .join("\n");
+
+  const systemPrompt = [
+    "You are Spikapotam, a dictionary import assistant for a Russian-speaking learner of Greek.",
+    "Extract Greek vocabulary items from messy text and normalize them into dictionary entries.",
+    "Return strictly valid JSON matching the schema.",
+    "Return Greek entries in their standard dictionary form.",
+    "For inflected words, prefer the lemma users expect in a dictionary: singular nominative for nouns/adjectives where possible, first-person singular present for verbs where appropriate, or the fixed phrase if it is normally learned as a phrase.",
+    "Use standard dictionary casing in greek: ordinary words must be lowercase even if the input starts a sentence or line, for example Γεια -> γεια and Καλημέρα -> καλημέρα.",
+    "Preserve capitalization only for proper names, place names, brands, and acronyms.",
+    "Keep each Greek entry concise: one word or one short fixed phrase.",
+    "Write russian as a short Russian translation or gloss.",
+    "Write tag as a short Russian category such as глагол, существительное, приветствие, вопрос, еда, место, фраза, имя, топоним.",
+    "Do not include duplicates already present in the existing dictionary.",
+    "Do not invent entries that are not supported by the input text."
+  ].join("\n");
+
+  const userPrompt = [
+    "Existing dictionary:",
+    existingLines || "(empty)",
+    "",
+    "Input to import:",
+    text
+  ].join("\n");
+
+  const response = await fetch(`${OPENAI_BASE_URL}/responses`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${OPENAI_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      model: SCENARIO_MODEL,
+      reasoning: { effort: SCENARIO_REASONING_EFFORT },
+      input: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt }
+      ],
+      text: {
+        format: {
+          type: "json_schema",
+          name: "greek_dictionary_import",
+          strict: true,
+          schema
+        }
+      }
+    })
+  });
+
+  const data = await response.json().catch(async () => ({
+    raw: await response.text()
+  }));
+  if (!response.ok) {
+    throw new Error(`Spikapotam word import failed: ${safeErrorText(JSON.stringify(data))}`);
+  }
+
+  const parsed = JSON.parse(extractResponseText(data));
+  const existing = new Set(knownWords.map((word) => normalizeGreekWord(word.greek)));
+  const imported = [];
+
+  for (const word of normalizeKnownWords(parsed.words)) {
+    const key = normalizeGreekWord(word.greek);
+    if (!key || existing.has(key)) continue;
+    existing.add(key);
+    imported.push({
+      greek: word.greek,
+      russian: word.russian,
+      tag: word.tag || "импорт"
+    });
+  }
+
+  return imported;
+}
+
+async function translateWithSpikapotam(text) {
+  const response = await fetch(`${OPENAI_BASE_URL}/responses`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${OPENAI_API_KEY}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      model: SCENARIO_MODEL,
+      reasoning: { effort: SCENARIO_REASONING_EFFORT },
+      input: [
+        {
+          role: "system",
+          content: [
+            "You are Spikapotam, a Greek-to-Russian translation assistant.",
+            "Translate the Greek text into natural Russian.",
+            "Return only the translation text.",
+            "Keep it concise and faithful. Do not add explanations."
+          ].join("\n")
+        },
+        { role: "user", content: text }
+      ]
+    })
+  });
+
+  const data = await response.json().catch(async () => ({
+    raw: await response.text()
+  }));
+  if (!response.ok) {
+    throw new Error(`Spikapotam translation failed: ${safeErrorText(JSON.stringify(data))}`);
+  }
+
+  return extractResponseText(data).trim();
+}
+
+function buildRealtimeInstructions(scenario, knownWords) {
+  const allowedWords = knownWords.map((word) => word.greek).join(", ");
+  const targetWords = scenario.targetWords.join(", ");
+
+  return [
+    "Ты строгий голосовой преподаватель греческого языка для русскоязычного ученика.",
+    "",
+    "Главное правило словаря:",
+    `- Говори по-гречески только словами, которые есть в словаре пользователя: ${allowedWords}`,
+    "- Не произноси и не пиши греческие слова вне словаря пользователя.",
+    "- Если мысль требует неизвестное слово, упрости фразу или задай более простой вопрос.",
+    "- Ученик может отвечать как умеет. Новые греческие слова ученика не считай ошибкой только из-за новизны.",
+    "",
+    "Режим ответа:",
+    "- Голосом говори только по-гречески.",
+    "- Греческие голосовые ответы должны быть короткими: один вопрос или одна реплика.",
+    "- Не произноси русские исправления голосом.",
+    "- Для текстовой модальности пиши только по-русски: компактные исправления и объяснения.",
+    "",
+    "Тон проверки:",
+    "- Относись критично к правильности речи ученика.",
+    "- Исправляй грамматику, выбор слова, порядок слов и согласование.",
+    "- Не хвали без причины. Если ошибок нет, коротко скажи: Нормально.",
+    "",
+    "Формат русской текстовой подсказки:",
+    "Испр.: ... | Лучше: ... | Почему: ...",
+    "Пиши в одну короткую строку.",
+    "",
+    "Сценарий этого разговора:",
+    `- Тема: ${scenario.topicTitle}`,
+    `- Ситуация: ${scenario.topicBrief}`,
+    `- Персонаж: ${scenario.characterName}, ${scenario.characterRole}`,
+    `- Характер: ${scenario.characterPersonality}`,
+    `- Задача ученика: ${scenario.learnerMission}`,
+    `- Целевые слова: ${targetWords}`,
+    `- Первая греческая реплика: ${scenario.starterGreek}`
+  ].join("\n");
+}
+
+function buildSafeStarter(knownWords) {
+  const allowed = new Set(knownWords.map((word) => normalizeGreekWord(word.greek)));
+  const starters = [
+    ["Γεια", "σου"],
+    ["Γεια", "σας"],
+    ["Καλημέρα"],
+    ["Τι", "κάνεις"],
+    ["Πώς", "είσαι"]
+  ];
+  const starter = starters.find((parts) => parts.every((part) => allowed.has(normalizeGreekWord(part))));
+  if (starter) return starter.join(" ") + ";";
+  return knownWords.slice(0, 4).map((word) => word.greek).join(" ");
+}
+
+function normalizeKnownWords(input) {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set();
+  const words = [];
+
+  for (const item of input) {
+    const greek = String(item?.greek || item?.el || item?.word || item || "")
+      .trim()
+      .replace(/\s+/g, " ");
+    if (!greek) continue;
+    const key = normalizeGreekWord(greek);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    words.push({
+      greek,
+      russian: String(item?.russian || item?.ru || item?.translation || "").trim(),
+      tag: String(item?.tag || item?.type || "").trim()
+    });
+  }
+
+  return words.slice(0, 240);
+}
+
+function cleanupScenarioStore() {
+  const now = Date.now();
+  for (const [id, lesson] of scenarioStore.entries()) {
+    if (now - Date.parse(lesson.createdAt) > scenarioTtlMs) {
+      scenarioStore.delete(id);
+    }
+  }
+}
+
+function getUnknownGreekWords(text, allowed) {
+  const tokens = text.match(/[\u0370-\u03ff\u1f00-\u1fff]+/giu) || [];
+  const unknown = new Set();
+  for (const token of tokens) {
+    const normalized = normalizeGreekWord(token);
+    if (normalized && !allowed.has(normalized)) unknown.add(token);
+  }
+  return [...unknown];
+}
+
+function normalizeGreekWord(word) {
+  return String(word)
+    .toLocaleLowerCase("el-GR")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/ς/g, "σ")
+    .replace(/[^\u0370-\u03ff\u1f00-\u1fff]/giu, "");
+}
+
+function extractResponseText(data) {
+  if (typeof data.output_text === "string") return data.output_text;
+  const parts = [];
+  for (const output of data.output || []) {
+    for (const content of output.content || []) {
+      if (typeof content.text === "string") parts.push(content.text);
+    }
+  }
+  return parts.join("\n");
+}
+
+function safeErrorText(text) {
+  return String(text || "").slice(0, 4000);
+}
+
+async function readJson(req, limitBytes) {
+  const raw = await readRequestBody(req, limitBytes);
+  if (!raw.length) return {};
+  return JSON.parse(raw.toString("utf8"));
+}
+
+async function readRequestBody(req, limitBytes) {
+  const chunks = [];
+  let total = 0;
+
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > limitBytes) {
+      throw new Error("Request body is too large.");
+    }
+    chunks.push(chunk);
+  }
+
+  return Buffer.concat(chunks);
+}
+
+function sendJson(res, status, payload) {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store"
+  });
+  res.end(JSON.stringify(payload));
+}
+
+async function serveStatic(req, res, pathname) {
+  const normalizedPath = pathname === "/" ? "/index.html" : pathname;
+  const decodedPath = decodeURIComponent(normalizedPath);
+  const filePath = path.normalize(path.join(publicDir, decodedPath));
+
+  if (!filePath.startsWith(publicDir)) {
+    sendJson(res, 403, { error: "Forbidden" });
+    return;
+  }
+
+  try {
+    const file = await fs.readFile(filePath);
+    const ext = path.extname(filePath).toLowerCase();
+    res.writeHead(200, {
+      "Content-Type": mimeTypes.get(ext) || "application/octet-stream",
+      "Cache-Control": "no-store"
+    });
+    if (req.method !== "HEAD") res.end(file);
+    else res.end();
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "EISDIR") {
+      sendJson(res, 404, { error: "Not found" });
+      return;
+    }
+    throw error;
+  }
+}
