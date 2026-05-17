@@ -26,9 +26,14 @@ npm run dev
 ```bash
 HOST=127.0.0.1
 PORT=5173
+REALTIME_FEMALE_VOICE=marin
+REALTIME_MALE_VOICE=cedar
 ```
 
 API key используется только сервером. Браузер не получает ключ.
+
+При создании сценария Spikapotam выбирает пол собеседника. Голосовая тренировка берёт
+`REALTIME_FEMALE_VOICE` для женского собеседника и `REALTIME_MALE_VOICE` для мужского.
 
 ## Активный словарь
 
