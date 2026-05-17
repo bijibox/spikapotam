@@ -1,6 +1,4 @@
 const els = {
-  statusKey: document.querySelector("#statusKey"),
-  statusRealtime: document.querySelector("#statusRealtime"),
   newConversationButton: document.querySelector("#newConversationButton"),
   startButton: document.querySelector("#startButton"),
   stopButton: document.querySelector("#stopButton"),
@@ -37,8 +35,7 @@ const state = {
   textNodes: new Map(),
   audioTranscriptBuffer: "",
   assistantTranslationSource: "",
-  assistantTranslationText: "",
-  apiStatus: null
+  assistantTranslationText: ""
 };
 
 init();
@@ -67,13 +64,9 @@ function bindEvents() {
 
 async function refreshStatus() {
   try {
-    const status = await getJson("/api/status");
-    state.apiStatus = status;
-    setPill(els.statusKey, status.hasOpenAIKey ? "Spikapotam" : "Нет ключа", status.hasOpenAIKey ? "ok" : "error");
-    setPill(els.statusRealtime, "Голос", "wait");
+    await getJson("/api/status");
     els.voiceDetail.textContent = "Голосовой режим";
   } catch (error) {
-    setPill(els.statusKey, "API ошибка", "error");
     addFeedback("Ошибка", error.message, "error");
   }
 }
@@ -138,7 +131,6 @@ async function startRealtime() {
 
     const dc = pc.createDataChannel("oai-events");
     dc.addEventListener("open", () => {
-      setPill(els.statusRealtime, "В эфире", "ok");
       els.voiceState.textContent = "Подключена";
       els.stopButton.disabled = false;
       els.voiceOrbit.classList.add("is-live");
@@ -186,15 +178,10 @@ function stopRealtime() {
   els.stopButton.disabled = true;
   els.voiceState.textContent = "Отключена";
   els.voiceOrbit.classList.remove("is-live");
-  setPill(els.statusRealtime, "Голос", "wait");
 }
 
 function updateConnectionState(connectionState) {
-  if (connectionState === "connected") {
-    setPill(els.statusRealtime, "В эфире", "ok");
-  } else if (["failed", "disconnected", "closed"].includes(connectionState)) {
-    setPill(els.statusRealtime, connectionState, connectionState === "closed" ? "wait" : "error");
-  }
+  void connectionState;
 }
 
 function sendInitialGreeting() {
@@ -639,12 +626,6 @@ async function parseJsonResponse(response) {
     throw new Error(data.error || response.statusText);
   }
   return data;
-}
-
-function setPill(element, text, tone) {
-  element.textContent = text;
-  element.classList.remove("status-ok", "status-error", "status-wait");
-  element.classList.add(`status-${tone}`);
 }
 
 function setBusy(button, busy, label) {

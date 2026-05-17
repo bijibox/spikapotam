@@ -70,36 +70,6 @@ button:disabled {
   text-transform: uppercase;
 }
 
-.model-strip {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-.status-pill {
-  display: inline-flex;
-  min-height: 32px;
-  align-items: center;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  padding: 6px 12px;
-  background: var(--paper);
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 700;
-}
-
-.status-ok {
-  border-color: rgba(50, 122, 92, 0.45);
-  color: var(--green);
-}
-
-.status-error {
-  border-color: rgba(173, 63, 63, 0.45);
-  color: var(--red);
-}
-
 .app-shell {
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(340px, 0.85fr);
@@ -506,10 +476,6 @@ button:disabled {
   .topbar {
     align-items: flex-start;
     flex-direction: column;
-  }
-
-  .model-strip {
-    justify-content: flex-start;
   }
 
   .section-head,
