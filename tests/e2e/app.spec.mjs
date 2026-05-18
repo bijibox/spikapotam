@@ -124,6 +124,16 @@ test("создает несколько тренировок с отдельны
 
   await page.getByRole("button", { name: /Тренировка 2/ }).click();
   await expect(page.locator("#trainingJournalList")).not.toContainText("Добавлены слова: μήλο");
+
+  await page.getByPlaceholder("Вставьте греческие слова или фразы").fill("μήλο");
+  await page.getByRole("button", { name: "Добавить слова" }).click();
+  await expect(page.locator("#trainingJournalList")).toContainText("Новых слов не найдено.");
+
+  await page.getByRole("button", { name: "Очистить журнал" }).click();
+  await expect(page.locator("#trainingJournalList")).not.toContainText("Новых слов не найдено.");
+
+  await page.getByRole("button", { name: /Тренировка 1/ }).click();
+  await expect(page.locator("#trainingJournalList")).toContainText("Добавлены слова: μήλο");
 });
 
 test("импортирует новое слово и удаляет его из активного словаря", async ({ page }) => {

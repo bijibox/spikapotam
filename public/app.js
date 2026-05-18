@@ -91,8 +91,6 @@ const state = {
   startingRealtime: false,
   loadingDictionary: false,
   importingWords: false,
-  translatingAssistant: false,
-  translatingJournalEntryIds: new Set(),
   removingWordKeys: new Set(),
   modelRequestCount: 0,
   realtimeSessionSerial: 0,
@@ -2298,7 +2296,7 @@ function buildRecentDialogueContext(training = getActiveTraining() || getSelecte
     lines.push(`${speaker}: ${text}`);
   }
 
-  const currentAssistantText = cleanTranscriptText(els.assistantTranscript.textContent);
+  const currentAssistantText = cleanTranscriptText(training.assistantTranscriptText);
   const currentAssistantLine = `Собеседник: ${currentAssistantText}`;
   if (hasTranslatableText(currentAssistantText) && !lines.includes(currentAssistantLine)) {
     const insertIndex = lines.at(-1)?.startsWith("Пользователь: ") ? lines.length - 1 : lines.length;
