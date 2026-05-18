@@ -15,76 +15,28 @@
     </header>
 
     <main class="app-shell">
-      <section class="conversation-panel" aria-labelledby="conversationTitle">
-        <div class="section-head">
-          <div>
-            <p class="eyebrow">Сценарий</p>
-            <h2 id="conversationTitle">Сценарий практики</h2>
-          </div>
-          <button id="createScenarioButton" class="primary-button" type="button">Создать сценарий</button>
-        </div>
-
-        <div id="scenarioGenerationPanel" class="generation-panel" hidden aria-live="polite">
-          <div class="generation-head">
-            <strong id="generationStatus">Генерация сценария</strong>
-            <span id="generationAttempt">Попытка 1</span>
-          </div>
-
-          <ol id="generationSteps" class="generation-steps">
-            <li data-step="topic">Тема</li>
-            <li data-step="character">Собеседник</li>
-            <li data-step="mission">Задание</li>
-            <li data-step="plan">План</li>
-            <li data-step="targetWords">Целевые слова</li>
-            <li data-step="validation">Проверка</li>
-          </ol>
-
-          <div id="generationErrors" class="generation-errors" hidden></div>
-        </div>
-
-        <div class="scenario-grid">
-          <div class="scenario-block">
-            <span class="field-label">Собеседник</span>
-            <strong id="characterName">Не выбран</strong>
-            <p id="characterRole">Роль появится после создания сценария.</p>
-          </div>
-          <div class="scenario-block">
-            <span class="field-label">Задание</span>
-            <strong id="topicTitle">Сценарий не создан</strong>
-            <p id="learnerMission">Задание появится после подготовки.</p>
-          </div>
-        </div>
-
-        <div class="target-words-bar" aria-label="Целевые слова сценария">
-          <span class="field-label">Целевые слова</span>
-          <div id="targetWordsList" class="target-words-list">
-            <span class="empty-state">Список появится после создания сценария.</span>
-          </div>
-        </div>
-
-        <div class="learner-plan-bar" aria-label="План ученика">
-          <span class="field-label">План ученика</span>
-          <ol id="learnerChecklist" class="learner-checklist">
-            <li class="empty-state">Чеклист появится после создания сценария.</li>
-          </ol>
-        </div>
-
-      </section>
-
       <section class="training-panel" aria-labelledby="trainingTitle">
-        <div class="section-head">
-          <div>
-            <p class="eyebrow">Прохождение</p>
+        <div class="training-topbar">
+          <div class="training-title-stack">
+            <p class="eyebrow">Тренировка</p>
             <h2 id="trainingTitle">Тренировка</h2>
             <p id="trainingSummary" class="panel-summary">Создайте сценарий, затем отдельную тренировку.</p>
           </div>
+          <div class="training-status-strip" aria-label="Статус тренировки">
+            <span id="trainingStatusPill" class="status-pill status-pill--draft">не начата</span>
+            <span id="trainingProgressPill" class="progress-pill">Шаг 0 из 0</span>
+          </div>
           <div class="training-actions">
-            <button id="createTrainingButton" class="primary-button" type="button" disabled>Создать тренировку</button>
-            <button id="clearTrainingJournalButton" class="ghost-button" type="button" disabled>Очистить журнал</button>
+            <button id="startTrainingButton" class="primary-button" type="button" disabled>Начать тренировку</button>
+            <button id="stopTrainingButton" class="ghost-button" type="button" disabled>Завершить</button>
+            <details class="overflow-menu">
+              <summary class="ghost-button" role="button">Ещё</summary>
+              <div class="overflow-menu-list">
+                <button id="clearTrainingJournalButton" class="menu-button" type="button" disabled>Очистить журнал</button>
+              </div>
+            </details>
           </div>
         </div>
-
-        <div id="trainingList" class="training-list" aria-label="Тренировки текущего сценария"></div>
 
         <div id="currentStepPanel" class="current-step-panel" aria-label="Текущий шаг тренировки">
           <div>
@@ -99,60 +51,170 @@
           </div>
         </div>
 
+        <section class="current-turn-panel" aria-labelledby="currentTurnTitle">
+          <div class="current-turn-head">
+            <div>
+              <span class="field-label">Текущий диалог</span>
+              <h3 id="currentTurnTitle">Последняя реплика и ваш ответ</h3>
+            </div>
+            <button id="translateAssistantButton" class="mini-button" type="button" disabled>Перевод</button>
+          </div>
+          <div class="transcript-panel">
+            <div class="transcript-card transcript-card--assistant">
+              <span class="field-label">Собеседник</span>
+              <p id="assistantTranscript" class="live-text greek-text" lang="el">Ожидает реплику</p>
+              <p id="assistantTranslation" class="translation-text" hidden></p>
+            </div>
+            <div class="transcript-card transcript-card--learner">
+              <span class="field-label">Вы</span>
+              <p id="userTranscript" class="live-text" lang="el">Ожидает реплику</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="journal-workspace" aria-labelledby="journalTitle">
+          <div class="training-journal-head">
+            <div>
+              <span class="field-label">Журнал</span>
+              <h3 id="journalTitle">Диалог, распознавание и проверка</h3>
+            </div>
+            <div class="journal-filters" role="tablist" aria-label="Фильтр журнала">
+              <button class="journal-filter is-active" type="button" data-journal-filter="dialog">Диалог</button>
+              <button class="journal-filter" type="button" data-journal-filter="errors">Ошибки</button>
+              <button class="journal-filter" type="button" data-journal-filter="events">События</button>
+            </div>
+          </div>
+          <div id="trainingJournalList" class="training-journal-list" aria-live="polite"></div>
+        </section>
+
         <div class="voice-stage">
           <div class="voice-orbit" aria-hidden="true">
             <span>ε</span>
           </div>
           <div class="voice-copy">
-            <span class="field-label">Голосовая тренировка</span>
+            <span class="field-label">Голосовой ввод</span>
             <strong id="voiceState" aria-live="polite">Ожидает запуска</strong>
             <p id="voiceDetail" aria-live="polite">Проверка подключения</p>
           </div>
-          <div class="voice-actions">
-            <button id="startTrainingButton" class="primary-button" type="button" disabled>Начать тренировку</button>
-            <button id="stopTrainingButton" class="ghost-button" type="button" disabled>Остановить тренировку</button>
-          </div>
         </div>
-
-        <div class="transcript-panel">
-          <div class="transcript-card">
-            <div class="transcript-head">
-              <span class="field-label">Собеседник</span>
-              <button id="translateAssistantButton" class="mini-button" type="button" disabled>Перевод</button>
-            </div>
-            <p id="assistantTranscript" class="live-text greek-text" lang="el">Ожидает реплику</p>
-            <p id="assistantTranslation" class="translation-text" hidden></p>
-          </div>
-          <div class="transcript-card">
-            <span class="field-label">Вы</span>
-            <p id="userTranscript" class="live-text" lang="el">Ожидает реплику</p>
-          </div>
-        </div>
-
-        <div class="training-journal-head">
-          <span class="field-label">Журнал</span>
-        </div>
-        <div id="trainingJournalList" class="training-journal-list" aria-live="polite"></div>
       </section>
 
-      <aside class="words-panel" aria-labelledby="wordsTitle">
-        <div class="section-head">
+      <aside class="context-panel" aria-labelledby="contextTitle">
+        <div class="section-head context-head">
           <div>
-            <p class="eyebrow">Материалы</p>
-            <h2 id="wordsTitle">Активный словарь · <span id="wordCount">0</span></h2>
+            <p class="eyebrow">Контекст</p>
+            <h2 id="contextTitle">Подготовка</h2>
           </div>
-          <button id="resetWordsButton" class="ghost-button" type="button">Обновить список</button>
+          <div class="context-head-actions">
+            <button id="createScenarioButton" class="ghost-button" type="button">Создать сценарий</button>
+            <button id="createTrainingButton" class="ghost-button" type="button" disabled>Создать тренировку</button>
+          </div>
         </div>
 
-        <div class="word-form">
-          <label class="sr-only" for="wordImportInput">Греческие слова или фразы для добавления</label>
-          <textarea id="wordImportInput" class="word-import-textarea" placeholder="Вставьте греческие слова или фразы" autocomplete="off"></textarea>
-          <button id="addWordButton" class="primary-button" type="button">Добавить слова</button>
+        <div class="context-tabs" role="tablist" aria-label="Контекст подготовки">
+          <button class="context-tab is-active" type="button" data-context-tab="step">Шаг</button>
+          <button class="context-tab" type="button" data-context-tab="scenario">Сценарий</button>
+          <button class="context-tab" type="button" data-context-tab="words">Слова</button>
+          <button class="context-tab" type="button" data-context-tab="plan">План</button>
         </div>
 
-        <label class="sr-only" for="wordSearchInput">Поиск по словарю</label>
-        <input id="wordSearchInput" class="search-input" type="search" placeholder="Поиск по словарю" autocomplete="off">
-        <div id="wordsList" class="words-list"></div>
+        <section class="context-panel-page is-active" data-context-panel="step" aria-label="Контекст текущего шага">
+          <div class="context-step-card">
+            <span class="field-label">Шаг</span>
+            <strong id="contextStepTitle">Тренировка не выбрана</strong>
+            <p id="contextStepTask">После создания тренировки здесь будет краткая задача текущего шага.</p>
+          </div>
+          <div class="context-step-card">
+            <span class="field-label">Ожидается</span>
+            <div id="contextStepWords" class="target-words-list">
+              <span class="empty-state">Целевые слова появятся после создания сценария.</span>
+            </div>
+          </div>
+          <div class="context-step-card">
+            <span class="field-label">Критерий</span>
+            <p id="contextStepCriterion">Условие перехода появится после подготовки сценария.</p>
+          </div>
+        </section>
+
+        <section class="context-panel-page conversation-panel" data-context-panel="scenario" aria-labelledby="conversationTitle" hidden>
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Сценарий</p>
+              <h2 id="conversationTitle">Сценарий практики</h2>
+            </div>
+          </div>
+
+          <div id="scenarioGenerationPanel" class="generation-panel" hidden aria-live="polite">
+            <div class="generation-head">
+              <strong id="generationStatus">Генерация сценария</strong>
+              <span id="generationAttempt">Попытка 1</span>
+            </div>
+
+            <ol id="generationSteps" class="generation-steps">
+              <li data-step="topic">Тема</li>
+              <li data-step="character">Собеседник</li>
+              <li data-step="mission">Задание</li>
+              <li data-step="plan">План</li>
+              <li data-step="targetWords">Целевые слова</li>
+              <li data-step="validation">Проверка</li>
+            </ol>
+
+            <div id="generationErrors" class="generation-errors" hidden></div>
+          </div>
+
+          <div class="scenario-grid">
+            <div class="scenario-block">
+              <span class="field-label">Собеседник</span>
+              <strong id="characterName">Не выбран</strong>
+              <p id="characterRole">Роль появится после создания сценария.</p>
+            </div>
+            <div class="scenario-block">
+              <span class="field-label">Задание</span>
+              <strong id="topicTitle">Сценарий не создан</strong>
+              <p id="learnerMission">Задание появится после подготовки.</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="context-panel-page words-panel" data-context-panel="words" aria-labelledby="wordsTitle" hidden>
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Материалы</p>
+              <h2 id="wordsTitle">Слова · <span id="wordCount">0</span></h2>
+            </div>
+            <button id="resetWordsButton" class="ghost-button" type="button">Обновить</button>
+          </div>
+
+          <div class="target-words-bar" aria-label="Целевые слова сценария">
+            <span class="field-label">Целевые слова сценария</span>
+            <div id="targetWordsList" class="target-words-list">
+              <span class="empty-state">Список появится после создания сценария.</span>
+            </div>
+          </div>
+
+          <div class="word-form">
+            <label class="sr-only" for="wordImportInput">Греческие слова или фразы для добавления</label>
+            <textarea id="wordImportInput" class="word-import-textarea" placeholder="Вставьте греческие слова или фразы" autocomplete="off"></textarea>
+            <button id="addWordButton" class="primary-button" type="button">Добавить слова</button>
+          </div>
+
+          <label class="sr-only" for="wordSearchInput">Поиск по словарю</label>
+          <input id="wordSearchInput" class="search-input" type="search" placeholder="Поиск по словарю" autocomplete="off">
+          <div id="wordsList" class="words-list"></div>
+        </section>
+
+        <section class="context-panel-page" data-context-panel="plan" aria-label="План и история тренировок" hidden>
+          <div class="learner-plan-bar" aria-label="План ученика">
+            <span class="field-label">План ученика</span>
+            <ol id="learnerChecklist" class="learner-checklist">
+              <li class="empty-state">Чеклист появится после создания сценария.</li>
+            </ol>
+          </div>
+          <details class="history-drawer" open>
+            <summary>История тренировок</summary>
+            <div id="trainingList" class="training-list" aria-label="Тренировки текущего сценария"></div>
+          </details>
+        </section>
       </aside>
     </main>
 

@@ -64,6 +64,7 @@ test("загружает словарь и фильтрует список сл�
   await expect(page.getByRole("heading", { name: /Голосовая практика греческого/ })).toBeVisible();
   await expect(page.locator("#voiceDetail")).toHaveText("Сервис готов");
   await expect(page.locator("#wordCount")).toHaveText("20");
+  await page.getByRole("button", { name: "Слова" }).click();
   await expect(page.getByText("καλημέρα")).toBeVisible();
 
   await page.getByPlaceholder("Поиск по словарю").fill("чай");
@@ -110,6 +111,7 @@ test("создает несколько тренировок с отдельны
   await page.getByRole("button", { name: "Создать сценарий" }).click();
   await page.getByRole("button", { name: "Создать тренировку" }).click();
 
+  await page.getByRole("button", { name: "Слова" }).click();
   await page.getByPlaceholder("Вставьте греческие слова или фразы").fill("μήλο");
   await page.getByRole("button", { name: "Добавить слова" }).click();
   await expect(page.locator("#trainingJournalList")).toContainText("Добавлены слова: μήλο");
@@ -119,19 +121,23 @@ test("создает несколько тренировок с отдельны
   await expect(page.locator("#trainingSummary")).toContainText("Тренировка 2 · черновик · 0/4 шагов · 0 записей");
   await expect(page.locator("#trainingJournalList")).not.toContainText("Добавлены слова: μήλο");
 
+  await page.getByRole("button", { name: "План" }).click();
   await page.getByRole("button", { name: /Тренировка 1/ }).click();
   await expect(page.locator("#trainingJournalList")).toContainText("Добавлены слова: μήλο");
 
   await page.getByRole("button", { name: /Тренировка 2/ }).click();
   await expect(page.locator("#trainingJournalList")).not.toContainText("Добавлены слова: μήλο");
 
+  await page.getByRole("button", { name: "Слова" }).click();
   await page.getByPlaceholder("Вставьте греческие слова или фразы").fill("μήλο");
   await page.getByRole("button", { name: "Добавить слова" }).click();
   await expect(page.locator("#trainingJournalList")).toContainText("Новых слов не найдено.");
 
+  await page.getByRole("button", { name: "Ещё" }).click();
   await page.getByRole("button", { name: "Очистить журнал" }).click();
   await expect(page.locator("#trainingJournalList")).not.toContainText("Новых слов не найдено.");
 
+  await page.getByRole("button", { name: "План" }).click();
   await page.getByRole("button", { name: /Тренировка 1/ }).click();
   await expect(page.locator("#trainingJournalList")).toContainText("Добавлены слова: μήλο");
 });
@@ -139,6 +145,7 @@ test("создает несколько тренировок с отдельны
 test("импортирует новое слово и удаляет его из активного словаря", async ({ page }) => {
   await page.goto(appBaseUrl);
 
+  await page.getByRole("button", { name: "Слова" }).click();
   await page.getByPlaceholder("Вставьте греческие слова или фразы").fill("μήλο");
   await page.getByRole("button", { name: "Добавить слова" }).click();
 
