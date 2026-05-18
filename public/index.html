@@ -18,10 +18,10 @@
       <section class="conversation-panel" aria-labelledby="conversationTitle">
         <div class="section-head">
           <div>
-            <p class="eyebrow">Тренировка</p>
+            <p class="eyebrow">Сценарий</p>
             <h2 id="conversationTitle">Сценарий практики</h2>
           </div>
-          <button id="newConversationButton" class="primary-button" type="button">Создать сценарий</button>
+          <button id="createScenarioButton" class="primary-button" type="button">Создать сценарий</button>
         </div>
 
         <div id="scenarioGenerationPanel" class="generation-panel" hidden aria-live="polite">
@@ -69,13 +69,30 @@
           </ol>
         </div>
 
-        <div id="currentStepPanel" class="current-step-panel" aria-label="Текущий шаг сценария">
+      </section>
+
+      <section class="training-panel" aria-labelledby="trainingTitle">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Прохождение</p>
+            <h2 id="trainingTitle">Тренировка</h2>
+            <p id="trainingSummary" class="panel-summary">Создайте сценарий, затем отдельную тренировку.</p>
+          </div>
+          <div class="training-actions">
+            <button id="createTrainingButton" class="primary-button" type="button" disabled>Создать тренировку</button>
+            <button id="clearTrainingJournalButton" class="ghost-button" type="button" disabled>Очистить журнал</button>
+          </div>
+        </div>
+
+        <div id="trainingList" class="training-list" aria-label="Тренировки текущего сценария"></div>
+
+        <div id="currentStepPanel" class="current-step-panel" aria-label="Текущий шаг тренировки">
           <div>
             <span class="field-label">Текущий шаг</span>
-            <strong id="currentStepTitle">Текущий шаг: не задан</strong>
+            <strong id="currentStepTitle">Текущий шаг: тренировка не выбрана</strong>
           </div>
-          <p id="currentStepQuestion" class="current-step-question" lang="el">Вопрос появится после создания сценария.</p>
-          <p id="currentStepReason">Причина появится после первой реплики.</p>
+          <p id="currentStepQuestion" class="current-step-question" lang="el">Создайте тренировку по готовому сценарию.</p>
+          <p id="currentStepReason">Прогресс будет отдельным для выбранной тренировки.</p>
           <div class="current-step-footer">
             <span id="routeMode">Режим: ожидание</span>
             <button id="addNeededWordsButton" class="mini-button" type="button" hidden>Добавить и продолжить</button>
@@ -92,8 +109,8 @@
             <p id="voiceDetail" aria-live="polite">Проверка подключения</p>
           </div>
           <div class="voice-actions">
-            <button id="startButton" class="primary-button" type="button">Начать</button>
-            <button id="stopButton" class="ghost-button" type="button" disabled>Завершить</button>
+            <button id="startTrainingButton" class="primary-button" type="button" disabled>Начать тренировку</button>
+            <button id="stopTrainingButton" class="ghost-button" type="button" disabled>Остановить тренировку</button>
           </div>
         </div>
 
@@ -111,16 +128,11 @@
             <p id="userTranscript" class="live-text" lang="el">Ожидает реплику</p>
           </div>
         </div>
-      </section>
 
-      <section class="feedback-panel" aria-labelledby="feedbackTitle">
-        <div class="section-head">
-          <div>
-            <h2 id="feedbackTitle">Журнал тренировки</h2>
-          </div>
-          <button id="clearFeedbackButton" class="ghost-button" type="button">Очистить журнал</button>
+        <div class="training-journal-head">
+          <span class="field-label">Журнал</span>
         </div>
-        <div id="feedbackList" class="feedback-list" aria-live="polite"></div>
+        <div id="trainingJournalList" class="training-journal-list" aria-live="polite"></div>
       </section>
 
       <aside class="words-panel" aria-labelledby="wordsTitle">
