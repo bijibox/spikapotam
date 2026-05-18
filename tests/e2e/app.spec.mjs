@@ -64,7 +64,7 @@ test("загружает словарь и фильтрует список сл�
   await expect(page.getByRole("heading", { name: /Голосовая практика греческого/ })).toBeVisible();
   await expect(page.locator("#voiceDetail")).toHaveText("Сервис готов");
   await expect(page.locator("#wordCount")).toHaveText("20");
-  await page.getByRole("button", { name: "Слова" }).click();
+  await openContextDrawer(page, "words");
   await expect(page.getByText("καλημέρα")).toBeVisible();
 
   await page.getByPlaceholder("Поиск по словарю").fill("чай");
@@ -85,17 +85,17 @@ test("создает сценарий, показывает план и пере
   await expect(page.locator("#characterName")).toHaveText("Мария");
   await expect(page.locator("#targetWordsList")).toContainText("τσάι");
   await expect(page.locator("#learnerChecklist li")).toHaveCount(4);
-  await expect(page.locator("#currentStepTitle")).toHaveText("Текущий шаг: тренировка не выбрана");
+  await expect(page.locator("#currentStepTitle")).toHaveText("Создайте тренировку по готовому сценарию.");
   await expect(page.locator("#generationStatus")).toHaveText("Сценарий готов");
   await expect(page.getByRole("button", { name: "Создать тренировку" })).toBeEnabled();
 
   await page.getByRole("button", { name: "Создать тренировку" }).click();
 
-  await expect(page.locator("#trainingList")).toContainText("Тренировка 1 · черновик · 0/4 шагов · 0 записей");
-  await expect(page.locator("#trainingSummary")).toContainText("Тренировка 1 · черновик · 0/4 шагов · 0 записей");
+  await expect(page.locator("#trainingList")).toContainText("Тренировка 1 · не начата · 0/4 шагов · 0 записей");
+  await expect(page.locator("#trainingSummary")).toContainText("Тренировка 1 · не начата · 0/4 шагов · 0 записей");
   await expect(page.locator("#assistantTranscript")).toHaveText("γεια σου;");
-  await expect(page.locator("#currentStepTitle")).toHaveText("Текущий шаг: 1 из 4");
-  await expect(page.locator("#currentStepQuestion")).toHaveText("γεια σου;");
+  await expect(page.locator("#currentStepTitle")).toHaveText("Поздороваться.");
+  await expect(page.locator("#currentStepQuestion")).toHaveText("Поздоровайтесь коротко.");
   await expect(page.getByRole("button", { name: "Начать тренировку" })).toBeEnabled();
 
   const translateButton = page.locator("#translateAssistantButton");
@@ -111,24 +111,24 @@ test("создает несколько тренировок с отдельны
   await page.getByRole("button", { name: "Создать сценарий" }).click();
   await page.getByRole("button", { name: "Создать тренировку" }).click();
 
-  await page.getByRole("button", { name: "Слова" }).click();
+  await openContextDrawer(page, "words");
   await page.getByPlaceholder("Вставьте греческие слова или фразы").fill("μήλο");
   await page.getByRole("button", { name: "Добавить слова" }).click();
   await expect(page.locator("#trainingJournalList")).toContainText("Добавлены слова: μήλο");
-  await expect(page.locator("#trainingList")).toContainText("Тренировка 1 · черновик · 0/4 шагов · 1 запись");
+  await expect(page.locator("#trainingList")).toContainText("Тренировка 1 · не начата · 0/4 шагов · 1 запись");
 
   await page.getByRole("button", { name: "Создать тренировку" }).click();
-  await expect(page.locator("#trainingSummary")).toContainText("Тренировка 2 · черновик · 0/4 шагов · 0 записей");
+  await expect(page.locator("#trainingSummary")).toContainText("Тренировка 2 · не начата · 0/4 шагов · 0 записей");
   await expect(page.locator("#trainingJournalList")).not.toContainText("Добавлены слова: μήλο");
 
-  await page.getByRole("button", { name: "План" }).click();
+  await openContextDrawer(page, "plan");
   await page.getByRole("button", { name: /Тренировка 1/ }).click();
   await expect(page.locator("#trainingJournalList")).toContainText("Добавлены слова: μήλο");
 
   await page.getByRole("button", { name: /Тренировка 2/ }).click();
   await expect(page.locator("#trainingJournalList")).not.toContainText("Добавлены слова: μήλο");
 
-  await page.getByRole("button", { name: "Слова" }).click();
+  await openContextDrawer(page, "words");
   await page.getByPlaceholder("Вставьте греческие слова или фразы").fill("μήλο");
   await page.getByRole("button", { name: "Добавить слова" }).click();
   await expect(page.locator("#trainingJournalList")).toContainText("Новых слов не найдено.");
@@ -137,7 +137,7 @@ test("создает несколько тренировок с отдельны
   await page.getByRole("button", { name: "Очистить журнал" }).click();
   await expect(page.locator("#trainingJournalList")).not.toContainText("Новых слов не найдено.");
 
-  await page.getByRole("button", { name: "План" }).click();
+  await openContextDrawer(page, "plan");
   await page.getByRole("button", { name: /Тренировка 1/ }).click();
   await expect(page.locator("#trainingJournalList")).toContainText("Добавлены слова: μήλο");
 });
@@ -145,7 +145,7 @@ test("создает несколько тренировок с отдельны
 test("импортирует новое слово и удаляет его из активного словаря", async ({ page }) => {
   await page.goto(appBaseUrl);
 
-  await page.getByRole("button", { name: "Слова" }).click();
+  await openContextDrawer(page, "words");
   await page.getByPlaceholder("Вставьте греческие слова или фразы").fill("μήλο");
   await page.getByRole("button", { name: "Добавить слова" }).click();
 
@@ -157,6 +157,12 @@ test("импортирует новое слово и удаляет его из
   await expect(page.locator("#wordCount")).toHaveText("20");
   await expect(page.locator("#wordsList").getByText("μήλο", { exact: true })).toHaveCount(0);
 });
+
+async function openContextDrawer(page, name) {
+  await page.locator(`details[data-context-panel="${name}"]`).evaluate((details) => {
+    details.open = true;
+  });
+}
 
 function createMockOpenAiServer() {
   return http.createServer(async (req, res) => {
