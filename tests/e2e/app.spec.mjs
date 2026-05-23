@@ -87,6 +87,11 @@ test("создает сценарий, показывает план и пере
   await expect(page.locator("#learnerChecklist li")).toHaveCount(4);
   await expect(page.locator("#currentStepTitle")).toHaveText("Создайте тренировку по готовому сценарию.");
   await expect(page.locator("#generationStatus")).toHaveText("Сценарий готов");
+  await expect(page.locator("#generationModel")).toContainText("gpt-5.5");
+  await expect(page.locator("#generationModel")).toContainText("priority");
+  await expect(page.locator("#generationThought")).toContainText("Сценарий сохранен");
+  await expect(page.locator("#generationActivityLog")).toContainText("Модель выбрала");
+  await expect(page.locator("#generationActiveTool")).toContainText("finish_scenario");
   await expect(page.getByRole("button", { name: "Создать тренировку" })).toBeEnabled();
 
   await page.getByRole("button", { name: "Создать тренировку" }).click();

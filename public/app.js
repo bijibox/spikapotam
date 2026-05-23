@@ -31,6 +31,10 @@ const els = {
   generationStatus: document.querySelector("#generationStatus"),
   generationAttempt: document.querySelector("#generationAttempt"),
   generationSteps: document.querySelector("#generationSteps"),
+  generationThought: document.querySelector("#generationThought"),
+  generationActiveTool: document.querySelector("#generationActiveTool"),
+  generationModel: document.querySelector("#generationModel"),
+  generationActivityLog: document.querySelector("#generationActivityLog"),
   generationErrors: document.querySelector("#generationErrors"),
   characterName: document.querySelector("#characterName"),
   characterRole: document.querySelector("#characterRole"),
@@ -705,6 +709,8 @@ function renderScenarioGenerationPanel() {
     );
   }
 
+  renderGenerationObserver(generation);
+
   if (generation.validationErrors.length) {
     els.generationErrors.hidden = false;
     els.generationErrors.replaceChildren(
@@ -722,6 +728,127 @@ function renderScenarioGenerationPanel() {
     els.generationErrors.hidden = true;
     els.generationErrors.replaceChildren();
   }
+}
+
+function renderGenerationObserver(generation) {
+  const lastEvent = generation.events.at(-1);
+  const lastToolEvent = [...generation.events]
+    .reverse()
+    .find((event) => event.toolName || event.toolCalls?.length);
+  const modelEvent = [...generation.events].reverse().find((event) => event.model);
+
+  els.generationThought.textContent = formatGenerationThought(lastEvent);
+  els.generationActiveTool.textContent = formatGenerationToolLine(lastToolEvent);
+  els.generationModel.textContent = formatGenerationModel(modelEvent);
+
+  const visibleEvents = generation.events.slice(-18);
+  els.generationActivityLog.replaceChildren(
+    ...visibleEvents.map((event) => {
+      const item = document.createElement("article");
+      item.className = `generation-log-entry generation-log-entry--${getGenerationEventTone(event)}`;
+
+      const meta = document.createElement("div");
+      meta.className = "generation-log-meta";
+      const time = document.createElement("time");
+      time.dateTime = event.timestamp || "";
+      time.textContent = formatEventTime(event.timestamp);
+      const type = document.createElement("span");
+      type.textContent = formatGenerationEventType(event);
+      meta.append(time, type);
+
+      const title = document.createElement("strong");
+      title.textContent = formatGenerationEventTitle(event);
+
+      const details = document.createElement("p");
+      details.textContent = formatGenerationEventDetails(event);
+      details.hidden = !details.textContent;
+
+      item.append(meta, title, details);
+      return item;
+    })
+  );
+  els.generationActivityLog.scrollTop = els.generationActivityLog.scrollHeight;
+}
+
+function formatGenerationThought(event) {
+  if (!event) return "Ожидаю первые события";
+  if (event.note) return event.note;
+  if (event.type === "tool_result") return `Применяю результат ${event.toolName}.`;
+  if (event.type === "tool_error") return `Инструмент ${event.toolName} вернул ошибку, нужно исправить аргументы.`;
+  if (event.type === "validation_failed") return "Проверка нашла проблемы, следующий цикл будет их исправлять.";
+  if (event.type === "validation_passed") return "Черновик прошел проверку, сценарий можно завершить.";
+  if (event.type === "scenario_ready") return "Сценарий сохранен и готов для тренировки.";
+  return event.label || "Модель работает над сценарием.";
+}
+
+function formatGenerationToolLine(event) {
+  if (!event) return "Инструменты ещё не вызывались.";
+  if (Array.isArray(event.toolCalls) && event.toolCalls.length) {
+    return `Модель вызвала: ${event.toolCalls.map((toolCall) => toolCall.name).join(", ")}.`;
+  }
+  if (event.toolName) {
+    const status = event.ok === false ? "ошибка" : "готово";
+    const detail = event.toolInput ? ` · ${event.toolInput}` : "";
+    return `${event.toolName}: ${status}${detail}`;
+  }
+  return event.label || "Инструменты ещё не вызывались.";
+}
+
+function formatGenerationModel(event) {
+  if (!event?.model) return "модель";
+  const effort = event.reasoningEffort ? ` · reasoning ${event.reasoningEffort}` : "";
+  const serviceTier = event.serviceTier ? ` · ${event.serviceTier}` : "";
+  return `${event.model}${effort}${serviceTier}`;
+}
+
+function getGenerationEventTone(event) {
+  if (event.type === "generation_failed" || event.type === "tool_error") return "error";
+  if (event.type === "validation_failed" || event.type === "transport_retry") return "warning";
+  if (event.type === "validation_passed" || event.type === "scenario_ready") return "success";
+  if (event.type === "model_request_started" || event.type === "model_response_received") return "model";
+  if (event.toolName || event.toolCalls?.length) return "tool";
+  return "neutral";
+}
+
+function formatGenerationEventType(event) {
+  if (event.type === "model_request_started" || event.type === "model_response_received") return "модель";
+  if (event.toolName || event.toolCalls?.length) return "tool";
+  if (event.type?.includes("validation")) return "проверка";
+  if (event.type?.includes("attempt") || event.type?.includes("restart")) return "попытка";
+  return "событие";
+}
+
+function formatGenerationEventTitle(event) {
+  if (event.toolName) return `${event.label || event.toolName}: ${event.toolName}`;
+  return event.label || event.type || "Событие";
+}
+
+function formatGenerationEventDetails(event) {
+  const parts = [];
+  if (event.note) parts.push(event.note);
+  if (event.toolInput) parts.push(event.toolInput);
+  if (Array.isArray(event.toolCalls) && event.toolCalls.length) {
+    parts.push(
+      event.toolCalls
+        .map((toolCall) => [toolCall.name, toolCall.input].filter(Boolean).join(": "))
+        .join(" · ")
+    );
+  }
+  if (Array.isArray(event.errors) && event.errors.length) {
+    parts.push(`${event.errors.length} ${getRussianPlural(event.errors.length, "ошибка", "ошибки", "ошибок")}`);
+  }
+  if (event.reason && !parts.includes(event.reason)) parts.push(event.reason);
+  return parts.filter(Boolean).join(" · ");
+}
+
+function formatEventTime(timestamp) {
+  const date = timestamp ? new Date(timestamp) : null;
+  if (!date || Number.isNaN(date.getTime())) return "--:--:--";
+  return date.toLocaleTimeString("ru-RU", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  });
 }
 
 function getCompletedGenerationSteps() {

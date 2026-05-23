@@ -1305,6 +1305,132 @@ summary:focus-visible {
   box-shadow: 0 0 0 5px rgba(239, 68, 68, 0.16);
 }
 
+.generation-observer {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: var(--radius);
+  background: rgba(2, 6, 23, 0.28);
+  padding: 12px;
+}
+
+.generation-observer-main {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+}
+
+.generation-observer-main strong {
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.generation-observer-main p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.generation-model-pill {
+  flex: 0 0 auto;
+  max-width: 46%;
+  border: 1px solid rgba(129, 140, 248, 0.24);
+  border-radius: 999px;
+  background: rgba(99, 102, 241, 0.12);
+  color: #c7d2fe;
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.generation-activity-log {
+  display: grid;
+  align-content: start;
+  max-height: 260px;
+  gap: 8px;
+  overflow: auto;
+  padding-right: 4px;
+}
+
+.generation-activity-log:empty::before {
+  content: "События появятся после запуска генерации.";
+  border: 1px dashed rgba(148, 163, 184, 0.2);
+  border-radius: var(--radius);
+  color: var(--text-muted);
+  padding: 10px;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.generation-log-entry {
+  display: grid;
+  gap: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  border-left: 3px solid rgba(148, 163, 184, 0.42);
+  border-radius: var(--radius);
+  background: rgba(2, 6, 23, 0.26);
+  padding: 9px 10px;
+}
+
+.generation-log-entry--model {
+  border-left-color: var(--accent-strong);
+}
+
+.generation-log-entry--tool {
+  border-left-color: var(--warning);
+}
+
+.generation-log-entry--success {
+  border-left-color: var(--success);
+}
+
+.generation-log-entry--warning {
+  border-left-color: var(--warning);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.generation-log-entry--error {
+  border-left-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.generation-log-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-faint);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.2;
+  text-transform: uppercase;
+}
+
+.generation-log-entry strong {
+  color: var(--text-soft);
+  font-size: 13px;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.generation-log-entry p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
 .generation-errors {
   display: grid;
   gap: 6px;
@@ -2705,6 +2831,69 @@ button:hover:not(:disabled) {
   box-shadow: 0 0 0 5px rgba(214, 66, 66, 0.12);
 }
 
+.generation-observer {
+  border-color: var(--panel-border);
+  background: #ffffff;
+}
+
+.generation-observer-main strong {
+  color: var(--text-primary);
+}
+
+.generation-observer-main p {
+  color: var(--text-muted);
+}
+
+.generation-model-pill {
+  border-color: #bfd1ff;
+  background: var(--info-soft);
+  color: var(--info);
+}
+
+.generation-activity-log:empty::before {
+  border-color: var(--panel-border);
+  color: var(--text-muted);
+}
+
+.generation-log-entry {
+  border-color: var(--panel-border);
+  background: #ffffff;
+}
+
+.generation-log-entry--model {
+  border-left-color: var(--info);
+}
+
+.generation-log-entry--tool {
+  border-left-color: var(--coral);
+}
+
+.generation-log-entry--success {
+  border-left-color: var(--success);
+}
+
+.generation-log-entry--warning {
+  border-left-color: var(--warning);
+  background: var(--warning-soft);
+}
+
+.generation-log-entry--error {
+  border-left-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.generation-log-meta {
+  color: var(--text-faint);
+}
+
+.generation-log-entry strong {
+  color: var(--text-soft);
+}
+
+.generation-log-entry p {
+  color: var(--text-muted);
+}
+
 .generation-errors {
   border-top-color: #c9d7ff;
 }
@@ -2948,6 +3137,15 @@ button:hover:not(:disabled) {
     padding-top: 12px;
     padding-left: 0;
   }
+
+  .generation-observer {
+    display: grid;
+  }
+
+  .generation-model-pill {
+    max-width: 100%;
+    justify-self: start;
+  }
 }
 
 @media (max-width: 520px) {
@@ -2965,6 +3163,10 @@ button:hover:not(:disabled) {
 
   .greek-text {
     font-size: 22px;
+  }
+
+  .generation-activity-log {
+    max-height: 220px;
   }
 }
 

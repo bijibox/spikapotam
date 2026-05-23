@@ -219,6 +219,17 @@
                   <li data-step="validation">Проверка</li>
                 </ol>
 
+                <div class="generation-observer" aria-label="Ход работы модели">
+                  <div class="generation-observer-main">
+                    <span class="field-label">Ход модели</span>
+                    <strong id="generationThought">Ожидаю первые события</strong>
+                    <p id="generationActiveTool">Инструменты ещё не вызывались.</p>
+                  </div>
+                  <span id="generationModel" class="generation-model-pill">модель</span>
+                </div>
+
+                <div id="generationActivityLog" class="generation-activity-log" role="log" aria-live="polite"></div>
+
                 <div id="generationErrors" class="generation-errors" hidden></div>
               </div>
 
