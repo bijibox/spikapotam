@@ -159,9 +159,7 @@ test("импортирует новое слово и удаляет его из
 });
 
 async function openContextDrawer(page, name) {
-  await page.locator(`details[data-context-panel="${name}"]`).evaluate((details) => {
-    details.open = true;
-  });
+  await page.locator(`button[data-context-tab="${name}"]`).click();
 }
 
 function createMockOpenAiServer() {

@@ -16,6 +16,7 @@ const els = {
   trainingSummary: document.querySelector("#trainingSummary"),
   trainingStatusPill: document.querySelector("#trainingStatusPill"),
   trainingProgressPill: document.querySelector("#trainingProgressPill"),
+  trainingProgressBar: document.querySelector("#trainingProgressBar"),
   trainingJournalList: document.querySelector("#trainingJournalList"),
   journalSubtitle: document.querySelector("#journalSubtitle"),
   journalFilterButtons: [...document.querySelectorAll("[data-journal-filter]")],
@@ -163,7 +164,7 @@ function setContextTab(tab) {
     if (panel.tagName === "DETAILS") {
       if (active) panel.open = true;
     } else {
-      panel.hidden = false;
+      panel.hidden = !active;
     }
   }
 }
@@ -932,6 +933,7 @@ function updateTrainingTopBar(training, message = "") {
     els.trainingStatusPill.textContent = state.creatingScenario ? "подготовка" : "не начата";
     els.trainingStatusPill.className = `status-pill ${state.creatingScenario ? "status-pill--starting" : "status-pill--draft"}`;
     els.trainingProgressPill.textContent = formatTrainingStepProgress(null);
+    updateTrainingProgressBar(null);
     if (!message && !state.scenario) {
       els.trainingSummary.textContent = "Создайте сценарий, затем отдельную тренировку.";
     }
@@ -943,6 +945,7 @@ function updateTrainingTopBar(training, message = "") {
   els.trainingStatusPill.textContent = formatTrainingStatus(training.status);
   els.trainingStatusPill.className = `status-pill status-pill--${training.status || "draft"}`;
   els.trainingProgressPill.textContent = formatTrainingStepProgress(training);
+  updateTrainingProgressBar(training);
   els.trainingSummary.title = scenarioTitle;
 }
 
@@ -951,6 +954,27 @@ function formatTrainingStepProgress(training = getSelectedTraining()) {
   if (!training || !total) return `Шаг 0 из ${total}`;
   const current = Math.min(total, Math.max(1, training.planStepIndex + 1));
   return `Шаг ${current} из ${total}`;
+}
+
+function updateTrainingProgressBar(training = getSelectedTraining()) {
+  if (!els.trainingProgressBar) return;
+  const percent = getTrainingProgressPercent(training);
+  els.trainingProgressBar.style.setProperty("--progress-value", `${percent}%`);
+  els.trainingProgressBar.setAttribute("aria-valuenow", String(percent));
+}
+
+function getTrainingProgressPercent(training = getSelectedTraining()) {
+  const plan = state.scenario?.scenario?.conversationPlan || [];
+  const total = plan.length;
+  if (!training || !total) return 0;
+  const completed = Math.min(
+    total,
+    Math.max(
+      training.planStepStatuses.filter((status) => status === "completed").length,
+      training.planStepIndex >= total ? total : 0
+    )
+  );
+  return Math.round((completed / total) * 100);
 }
 
 function getTrainingVoiceState(training) {
