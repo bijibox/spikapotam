@@ -22,12 +22,11 @@
           <button id="createTrainingButton" class="ghost-button" type="button" disabled>Создать тренировку</button>
         </div>
 
-        <nav class="sidebar-nav context-tabs" aria-label="Контекстные панели" role="tablist">
-          <button data-context-tab="step" class="nav-item is-active" type="button" role="tab">Текущий шаг</button>
-          <button data-context-tab="scenario" class="nav-item" type="button" role="tab">Сценарий</button>
-          <button data-context-tab="plan" class="nav-item" type="button" role="tab">План</button>
-          <button data-context-tab="words" class="nav-item" type="button" role="tab">Словарь</button>
-        </nav>
+        <div class="sidebar-note" aria-label="Фокус приложения">
+          <span class="field-label">Фокус</span>
+          <strong>Тренировка в центре</strong>
+          <p>Сценарий, план и словарь находятся в панели контекста.</p>
+        </div>
       </aside>
 
       <main class="app-main">
@@ -64,39 +63,58 @@
         <div class="app-content">
           <div class="main-column">
             <!-- CURRENT WORKOUT (Left column) -->
-            <section id="currentStepPanel" class="current-action-panel glass-container" aria-labelledby="currentActionTitle">
+            <section id="currentStepPanel" class="current-action-panel workout-focus" aria-labelledby="currentActionTitle">
               <div class="current-action-head">
                 <div>
-                  <span class="field-label">Сейчас</span>
-                  <h3 id="currentActionTitle">Сейчас скажите</h3>
+                  <span class="field-label">Текущая тренировка</span>
+                  <h3 id="currentActionTitle">Что делать сейчас</h3>
+                  <p id="currentCoachLine" class="current-coach-line">Создайте сценарий, затем отдельную тренировку.</p>
                 </div>
-                <span id="routeMode" class="action-status">Режим: ожидание</span>
+                <div class="current-status-stack" aria-label="Состояние текущего шага">
+                  <span id="currentStepBadge" class="step-badge">Шаг 0 из 0</span>
+                  <span id="routeMode" class="action-status">Режим: ожидание</span>
+                </div>
               </div>
 
-              <div class="current-action-flow">
-                <div class="action-block action-block--assistant glass-panel">
+              <ol id="stepProgressRail" class="step-progress-rail" aria-label="Шаги тренировки">
+                <li class="step-progress-empty">План шагов появится после создания сценария.</li>
+              </ol>
+
+              <div class="current-action-flow" aria-label="Текущий рабочий поток">
+                <div class="action-block action-block--assistant workout-card">
                   <div class="action-block-header">
-                    <span class="field-label">Собеседник сказал</span>
+                    <div>
+                      <span class="step-kicker">1 · Слушайте</span>
+                      <h4>Реплика собеседника</h4>
+                    </div>
                     <button id="translateAssistantButton" class="mini-button translate-inline-btn" type="button" disabled>Перевод</button>
                   </div>
                   <p id="assistantTranscript" class="live-text greek-text" lang="el">Ожидает реплику</p>
                   <p id="assistantTranslation" class="translation-text" hidden></p>
                 </div>
 
-                <div class="action-block action-block--task glass-panel">
+                <div class="action-block action-block--task workout-card workout-card--primary">
                   <div class="action-block-header">
-                    <span class="field-label">Ваша задача</span>
+                    <div>
+                      <span class="step-kicker">2 · Ответьте</span>
+                      <h4>Ваша задача</h4>
+                    </div>
                   </div>
                   <strong id="currentStepTitle">Тренировка не выбрана</strong>
-                  <p id="currentStepReason">Создайте сценарий, затем отдельную тренировку.</p>
+
+                  <div class="answer-brief">
+                    <span class="field-label">Скажите</span>
+                    <p id="currentStepQuestion">Короткая греческая фраза.</p>
+                  </div>
+
+                  <div class="acceptance-brief">
+                    <span class="field-label">Переход дальше</span>
+                    <p id="currentStepReason">Создайте сценарий, затем отдельную тренировку.</p>
+                  </div>
 
                   <div class="current-action-instruction">
                     <div>
-                      <span class="field-label">Формат ответа</span>
-                      <p id="currentStepQuestion">Короткая греческая фраза.</p>
-                    </div>
-                    <div>
-                      <span class="field-label">Используйте</span>
+                      <span class="field-label">Целевые слова</span>
                       <div id="currentActionWords" class="target-words-list current-action-words">
                         <span class="empty-state">Слова появятся после создания тренировки.</span>
                       </div>
@@ -110,7 +128,7 @@
                   <div id="currentStepHint" class="current-action-hint" hidden></div>
                 </div>
 
-                <div class="voice-stage glass-panel">
+                <div class="voice-stage workout-card">
                   <div class="voice-stage-indicator">
                     <div class="voice-orbit" aria-hidden="true">
                       <span class="sound-wave sound-wave--one"></span>
@@ -120,12 +138,12 @@
                     </div>
                   </div>
                   <div class="voice-copy">
-                    <span class="field-label">Микрофон</span>
+                    <span class="step-kicker">3 · Говорите</span>
                     <strong id="voiceState" aria-live="polite">Ожидает запуска</strong>
                     <p id="voiceDetail" aria-live="polite">Проверка подключения</p>
                   </div>
                   <div class="voice-transcript">
-                    <span class="field-label">Вы говорите</span>
+                    <span class="field-label">Последний распознанный ответ</span>
                     <p id="userTranscript" class="live-text" lang="el">Ожидает реплику</p>
                   </div>
                 </div>
@@ -152,6 +170,19 @@
 
           <div class="context-column">
             <!-- CONTEXT PANELS (Right column) -->
+            <section class="context-switcher glass-panel" aria-labelledby="contextSwitcherTitle">
+              <div class="context-switcher-head">
+                <span class="field-label">Контекст</span>
+                <h2 id="contextSwitcherTitle" class="context-switcher-title">Справка и материалы</h2>
+              </div>
+              <nav class="context-tabs context-panel-tabs" aria-label="Контекстные панели" role="tablist">
+                <button data-context-tab="step" class="context-tab is-active" type="button" role="tab">Текущий шаг</button>
+                <button data-context-tab="scenario" class="context-tab" type="button" role="tab">Сценарий</button>
+                <button data-context-tab="plan" class="context-tab" type="button" role="tab">План</button>
+                <button data-context-tab="words" class="context-tab" type="button" role="tab">Словарь</button>
+              </nav>
+            </section>
+
             <section class="context-panel-page is-active glass-panel" data-context-panel="step" aria-label="Контекст текущего шага">
               <h2 id="contextTitle" class="context-panel-title">Справка по шагу</h2>
               <div class="context-step-card">

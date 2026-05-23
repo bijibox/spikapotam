@@ -39,6 +39,10 @@ const els = {
   targetWordsList: document.querySelector("#targetWordsList"),
   learnerChecklist: document.querySelector("#learnerChecklist"),
   currentStepPanel: document.querySelector("#currentStepPanel"),
+  currentActionTitle: document.querySelector("#currentActionTitle"),
+  currentCoachLine: document.querySelector("#currentCoachLine"),
+  currentStepBadge: document.querySelector("#currentStepBadge"),
+  stepProgressRail: document.querySelector("#stepProgressRail"),
   currentStepTitle: document.querySelector("#currentStepTitle"),
   currentStepQuestion: document.querySelector("#currentStepQuestion"),
   currentStepReason: document.querySelector("#currentStepReason"),
@@ -1119,13 +1123,21 @@ function renderLearnerChecklist(plan) {
 
 function renderCurrentStepStatus(plan, training = getSelectedTraining()) {
   const steps = Array.isArray(plan) ? plan : [];
+  renderStepProgressRail(steps, training);
   if (!training) {
+    updateCurrentWorkoutFrame({
+      title: state.scenario ? "Создайте тренировку" : "Создайте сценарий",
+      coach: state.scenario
+        ? "Сценарий готов. Создайте отдельную тренировку, чтобы получить первый голосовой ход."
+        : "Сначала подготовьте сценарий. После этого здесь будет одна главная инструкция на текущий ход.",
+      badge: `Шаг 0 из ${steps.length}`,
+      routeMode: "Режим: ожидание"
+    });
     els.currentStepTitle.textContent = state.scenario
       ? "Создайте тренировку по готовому сценарию."
       : "Сначала создайте сценарий.";
     els.currentStepQuestion.textContent = "Тренировка ещё не начата.";
     els.currentStepReason.textContent = "После создания тренировки здесь появится конкретная инструкция к ответу.";
-    els.routeMode.textContent = "Режим: ожидание";
     els.addNeededWordsButton.hidden = true;
     renderCurrentActionWords([]);
     renderCurrentActionHint(null);
@@ -1135,10 +1147,15 @@ function renderCurrentStepStatus(plan, training = getSelectedTraining()) {
   }
 
   if (!steps.length) {
+    updateCurrentWorkoutFrame({
+      title: "План не задан",
+      coach: "В сценарии нет шагов разговора. Создайте новый сценарий, чтобы тренировка стала пошаговой.",
+      badge: "Шаг 0 из 0",
+      routeMode: "Режим: ожидание"
+    });
     els.currentStepTitle.textContent = "Шаг не задан.";
     els.currentStepQuestion.textContent = "Скажите короткую греческую фразу.";
     els.currentStepReason.textContent = "В сценарии пока нет плана разговора.";
-    els.routeMode.textContent = "Режим: ожидание";
     els.addNeededWordsButton.hidden = true;
     renderCurrentActionWords([]);
     renderCurrentActionHint(training);
@@ -1148,10 +1165,15 @@ function renderCurrentStepStatus(plan, training = getSelectedTraining()) {
   }
 
   if (training.planStepIndex >= steps.length) {
+    updateCurrentWorkoutFrame({
+      title: "Тренировка закрыта",
+      coach: "Все условия плана выполнены. Можно завершить тренировку или создать новую попытку.",
+      badge: `Шаг ${steps.length} из ${steps.length}`,
+      routeMode: "Режим: завершено"
+    });
     els.currentStepTitle.textContent = "Сценарий закрыт.";
     els.currentStepQuestion.textContent = "Можно завершить тренировку.";
     els.currentStepReason.textContent = "Все условия плана выполнены.";
-    els.routeMode.textContent = "Режим: завершено";
     els.addNeededWordsButton.hidden = true;
     renderCurrentActionWords([]);
     renderCurrentActionHint(training);
@@ -1162,16 +1184,93 @@ function renderCurrentStepStatus(plan, training = getSelectedTraining()) {
 
   const step = steps[training.planStepIndex];
   const words = getCurrentStepTargetWords(step, training.planStepIndex, steps.length);
+  updateCurrentWorkoutFrame({
+    title: getCurrentWorkoutHeading(training),
+    coach: formatCurrentCoachLine(training, step),
+    badge: `Шаг ${training.planStepIndex + 1} из ${steps.length}`,
+    routeMode: `Режим: ${formatRouteMode(training.routeMode)}`
+  });
   els.currentStepTitle.textContent = step.learnerTask || "Сформулируйте ответ на реплику собеседника.";
   els.currentStepQuestion.textContent = formatExpectedAnswerInstruction(step);
   els.currentStepQuestion.lang = "ru";
   els.currentStepReason.textContent = formatCurrentStepAcceptance(step, words, training);
-  els.routeMode.textContent = `Режим: ${formatRouteMode(training.routeMode)}`;
   els.addNeededWordsButton.hidden = !training.pendingScenarioWords.length;
   renderCurrentActionWords(words);
   renderCurrentActionHint(training);
   renderContextStepStatus(steps, training);
   renderLearnerChecklist(steps);
+}
+
+function updateCurrentWorkoutFrame({ title, coach, badge, routeMode }) {
+  if (els.currentActionTitle) els.currentActionTitle.textContent = title || "Что делать сейчас";
+  if (els.currentCoachLine) els.currentCoachLine.textContent = coach || "";
+  if (els.currentStepBadge) els.currentStepBadge.textContent = badge || formatTrainingStepProgress();
+  if (routeMode) els.routeMode.textContent = routeMode;
+}
+
+function getCurrentWorkoutHeading(training) {
+  if (!training) return "Что делать сейчас";
+  if (training.status === "starting") return "Подключаем голос";
+  if (training.status === "running") return "Ответьте по-гречески";
+  if (training.status === "stopped") return "Продолжите с этого шага";
+  if (training.status === "completed") return "Тренировка закрыта";
+  return "Готово к запуску";
+}
+
+function formatCurrentCoachLine(training, step = {}) {
+  if (!training) return "";
+  if (training.lastBlockingReason) {
+    return `Исправьте последний ответ, чтобы перейти дальше: ${training.lastBlockingReason}`;
+  }
+  if (training.status === "running") {
+    return `Слушайте реплику собеседника и ответьте голосом: ${formatExpectedAnswerInstruction(step)}`;
+  }
+  if (training.status === "starting") {
+    return "Подключается микрофон. Когда статус станет активным, ответьте голосом по текущей задаче.";
+  }
+  if (training.status === "stopped") {
+    return "Тренировка на паузе. Продолжите её, чтобы собеседник снова говорил голосом.";
+  }
+  return "Нажмите «Начать тренировку». Первый ответ ожидается по задаче ниже.";
+}
+
+function renderStepProgressRail(steps, training = getSelectedTraining()) {
+  if (!els.stepProgressRail) return;
+  if (!Array.isArray(steps) || !steps.length) {
+    const empty = document.createElement("li");
+    empty.className = "step-progress-empty";
+    empty.textContent = "План шагов появится после создания сценария.";
+    els.stepProgressRail.replaceChildren(empty);
+    return;
+  }
+
+  els.stepProgressRail.replaceChildren(
+    ...steps.map((step, index) => {
+      const status = getStepRailStatus(index, steps.length, training);
+      const item = document.createElement("li");
+      item.className = `step-progress-item step-progress-item--${status}`;
+      if (status === "current") item.setAttribute("aria-current", "step");
+
+      const number = document.createElement("span");
+      number.className = "step-progress-number";
+      number.textContent = String(index + 1);
+
+      const copy = document.createElement("span");
+      copy.className = "step-progress-copy";
+      copy.textContent = step?.learnerTask || `Шаг ${index + 1}`;
+
+      item.append(number, copy);
+      return item;
+    })
+  );
+}
+
+function getStepRailStatus(index, totalSteps, training = getSelectedTraining()) {
+  if (!training) return "pending";
+  if (training.planStepStatuses[index] === "completed") return "completed";
+  if (training.planStepIndex >= totalSteps) return "completed";
+  if (index === training.planStepIndex) return "current";
+  return "pending";
 }
 
 function renderCurrentActionWords(words) {
@@ -1214,10 +1313,25 @@ function formatCurrentStepAcceptance(step = {}, words = [], training = getSelect
 }
 
 function toUserFacingCriterion(text) {
-  const value = cleanTranscriptText(text)
+  const rawValue = cleanTranscriptText(text).replace(/\.$/u, "");
+  const normalized = rawValue.toLocaleLowerCase("ru-RU");
+  const friendlyCriteria = [
+    [/^(?:ученик|пользователь)\s+поздоровался$/iu, "вы поздороваетесь"],
+    [/^(?:ученик|пользователь)\s+попросил\s+(.+)$/iu, (_match, target) => `вы попросите ${target}`],
+    [/^(?:ученик|пользователь)\s+назвал\s+(.+)$/iu, (_match, target) => `вы назовете ${target}`],
+    [/^(?:ученик|пользователь)\s+поблагодарил$/iu, "вы поблагодарите"],
+    [/^(?:ученик|пользователь)\s+подтвердил\s+(.+)$/iu, (_match, target) => `вы подтвердите ${target}`],
+    [/^(?:ученик|пользователь)\s+уточнил\s+(.+)$/iu, (_match, target) => `вы уточните ${target}`]
+  ];
+
+  for (const [pattern, replacement] of friendlyCriteria) {
+    if (!pattern.test(normalized)) continue;
+    return rawValue.replace(pattern, replacement);
+  }
+
+  const value = rawValue
     .replace(/^Ученик\s+/iu, "вы ")
-    .replace(/^Пользователь\s+/iu, "вы ")
-    .replace(/\.$/u, "");
+    .replace(/^Пользователь\s+/iu, "вы ");
   if (!value) return "вы выполните задачу текущего шага";
   return value[0].toLocaleLowerCase("ru-RU") + value.slice(1);
 }
