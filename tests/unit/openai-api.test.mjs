@@ -19,6 +19,7 @@ let mockOpenAiBaseUrl;
 let realtimeRequestCount = 0;
 let directScenarioRequestCount = 0;
 let scenarioAgentMode = "valid";
+let latestScenarioAgentRequest = null;
 
 before(async () => {
   mockOpenAiServer = createMockOpenAiServer();
@@ -47,6 +48,7 @@ beforeEach(async () => {
   realtimeRequestCount = 0;
   directScenarioRequestCount = 0;
   scenarioAgentMode = "valid";
+  latestScenarioAgentRequest = null;
   await fs.copyFile(fixturePath, dictionaryPath);
 });
 
@@ -74,6 +76,9 @@ describe("OpenAI-backed API", () => {
     assert.equal(scenarioResponse.scenario.conversationPlan[0].assistantQuestionGreek, "γεια σου;");
     assert.match(scenarioResponse.scenario.topicTitle, /: чай у стойки$/);
     assert.equal(scenarioResponse.scenario.topicBrief, "Утро в маленькой кофейне, нужно заказать чай.");
+    assert.equal(latestScenarioAgentRequest.model, "gpt-5.5");
+    assert.equal(latestScenarioAgentRequest.reasoning.effort, "medium");
+    assert.equal(latestScenarioAgentRequest.service_tier, "priority");
     assert.deepEqual(
       scenarioResponse.scenario.targetWords.slice(0, 4),
       ["γεια", "σου", "τσάι", "ένα"]
@@ -224,6 +229,7 @@ function createMockOpenAiServer() {
 
     const schemaName = body?.text?.format?.name || "";
     if (Array.isArray(body.tools) && body.tools.some((tool) => tool.name === "set_topic")) {
+      latestScenarioAgentRequest = body;
       sendJson(res, 200, {
         output: mockScenarioAgentOutput(body, scenarioAgentMode)
       });

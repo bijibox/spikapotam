@@ -19,6 +19,7 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY || "";
 const OPENAI_BASE_URL = process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
 const SCENARIO_MODEL = process.env.SCENARIO_MODEL || "gpt-5.5";
 const SCENARIO_REASONING_EFFORT = process.env.SCENARIO_REASONING_EFFORT || "medium";
+const SCENARIO_SERVICE_TIER = process.env.SCENARIO_SERVICE_TIER || "priority";
 const WORD_IMPORT_MODEL = process.env.WORD_IMPORT_MODEL || "gpt-5.4-mini";
 const WORD_IMPORT_REASONING_EFFORT = process.env.WORD_IMPORT_REASONING_EFFORT || "none";
 const WORD_IMPORT_MAX_OUTPUT_TOKENS =
@@ -743,7 +744,11 @@ async function generateScenarioWithAgent(knownWords, eventSink = null, options =
     type: "run_started",
     label: "Создаю сценарий",
     runId,
-    maxAttempts
+    maxAttempts,
+    model: SCENARIO_MODEL,
+    reasoningEffort: SCENARIO_REASONING_EFFORT,
+    serviceTier: SCENARIO_SERVICE_TIER,
+    note: "Запускаю быстрый агент сценариев и готовлю черновик."
   });
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -767,6 +772,7 @@ async function generateScenarioWithAgent(knownWords, eventSink = null, options =
       attempt,
       maxAttempts,
       reason: lastFailure?.reason || "",
+      note: `Выбрана тема: ${topicFamily}. Собираю черновик по активному словарю.`,
       draft: publicDraftState(draft, normalizedKnownWords)
     });
 
@@ -894,7 +900,11 @@ async function runAgentFillLoop({
       label: cycle === 1 ? "Заполняю черновик" : "Исправляю черновик",
       runId: draft.runId,
       attempt: draft.attempt,
-      cycle
+      cycle,
+      note:
+        cycle === 1
+          ? "Проверяю пустые поля и выбираю инструменты для первого заполнения."
+          : "Смотрю на ошибки проверки и выбираю точечные исправления."
     });
 
     let toolCalls;
@@ -967,6 +977,7 @@ async function runAgentFillLoop({
         attempt: draft.attempt,
         cycle,
         toolName: toolCall.name,
+        toolInput: summarizeToolInput(toolCall.name, toolCall.arguments),
         field: result.field || "",
         ok: result.ok,
         error: result.error || null,
@@ -999,6 +1010,9 @@ async function runAgentFillLoop({
       attempt: draft.attempt,
       cycle,
       ok: latestValidation.ok,
+      note: latestValidation.ok
+        ? "Черновик соответствует правилам, можно завершать сценарий."
+        : "Детерминированная проверка нашла проблемы, модель вернется к исправлениям.",
       errors: latestValidation.errors,
       warnings: latestValidation.warnings,
       missingFields: latestValidation.missingFields,
@@ -1074,12 +1088,43 @@ async function callAgentWithRetry({
 }) {
   for (let retry = 0; retry <= retries; retry += 1) {
     try {
-      return await callAgent({
+      eventSink({
+        type: "model_request_started",
+        label: "Запрос к модели",
+        runId: draft.runId,
+        attempt: draft.attempt,
+        cycle,
+        model: SCENARIO_MODEL,
+        reasoningEffort: SCENARIO_REASONING_EFFORT,
+        serviceTier: SCENARIO_SERVICE_TIER,
+        note: "Отправляю текущий черновик, словарь и ошибки проверки модели."
+      });
+      const toolCalls = await callAgent({
         draft,
         knownWords,
         lastValidationErrors,
         cycle
       });
+      eventSink({
+        type: "model_response_received",
+        label: toolCalls.length
+          ? `Модель выбрала ${toolCalls.length} инструментов`
+          : "Модель не выбрала инструменты",
+        runId: draft.runId,
+        attempt: draft.attempt,
+        cycle,
+        model: SCENARIO_MODEL,
+        reasoningEffort: SCENARIO_REASONING_EFFORT,
+        serviceTier: SCENARIO_SERVICE_TIER,
+        toolCalls: toolCalls.map((toolCall) => ({
+          name: toolCall.name,
+          input: summarizeToolInput(toolCall.name, toolCall.arguments)
+        })),
+        note: toolCalls.length
+          ? "Ответ модели содержит вызовы инструментов для изменения серверного черновика."
+          : "Ответ модели не изменил черновик."
+      });
+      return toolCalls;
     } catch (error) {
       const retryable =
         error instanceof HttpError && (error.status === 502 || error.status === 504);
@@ -1101,6 +1146,7 @@ async function callScenarioAgent({ draft, knownWords, lastValidationErrors, cycl
   const payload = withOptionalReasoning(
     {
       model: SCENARIO_MODEL,
+      service_tier: SCENARIO_SERVICE_TIER,
       input: [
         {
           role: "system",
@@ -1396,6 +1442,40 @@ function collectResponseToolCall(calls, item) {
     name,
     arguments: args
   });
+}
+
+function summarizeToolInput(toolName, args = {}) {
+  const values = [];
+  if (toolName === "set_topic") {
+    if (args.topicTitle) values.push(`тема: ${cleanFieldText(args.topicTitle)}`);
+    if (args.difficulty) values.push(`сложность: ${cleanFieldText(args.difficulty)}`);
+  } else if (toolName === "set_character") {
+    if (args.characterName) values.push(`имя: ${cleanFieldText(args.characterName)}`);
+    if (args.characterRole) values.push(`роль: ${cleanFieldText(args.characterRole)}`);
+  } else if (toolName === "set_learner_mission") {
+    if (args.learnerMission) values.push(`миссия: ${cleanFieldText(args.learnerMission)}`);
+  } else if (toolName === "set_starter_greek") {
+    if (args.starterGreek) values.push(`старт: ${cleanFieldText(args.starterGreek)}`);
+  } else if (toolName === "set_conversation_plan") {
+    const stepCount = Array.isArray(args.steps) ? args.steps.length : 0;
+    values.push(`${stepCount} ${russianPlural(stepCount, "шаг", "шага", "шагов")}`);
+  } else if (toolName === "set_target_words") {
+    const words = Array.isArray(args.targetWords) ? args.targetWords : [];
+    values.push(words.slice(0, 8).map(cleanFieldText).filter(Boolean).join(", "));
+  } else if (toolName === "finish_scenario") {
+    values.push("финальная проверка");
+  }
+
+  return values.filter(Boolean).join("; ").slice(0, 240);
+}
+
+function russianPlural(count, one, few, many) {
+  const absolute = Math.abs(count);
+  const mod10 = absolute % 10;
+  const mod100 = absolute % 100;
+  if (mod10 === 1 && mod100 !== 11) return one;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
+  return many;
 }
 
 function createScenarioAgentToolExecutor({ draft, knownWords }) {
