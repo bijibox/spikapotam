@@ -138,6 +138,7 @@ const state = {
   removingWordKeys: new Set(),
   activeContextTab: "step",
   journalFilter: "dialog",
+  renderedJournalTrainingId: "",
   modelRequestCount: 0,
   realtimeSessionSerial: 0,
   stoppingRealtime: false
@@ -206,7 +207,7 @@ function setJournalFilter(filter) {
     button.classList.toggle("is-active", active);
     button.setAttribute("aria-selected", String(active));
   }
-  renderJournalEntries(getSelectedTraining());
+  renderJournalEntries(getSelectedTraining(), { forceScroll: true });
 }
 
 function hasRealtimeSession() {
@@ -3303,7 +3304,7 @@ function dedupeAssistantJournalEntry(entry) {
 
   if (entry.noteNode && !previous.noteNode) {
     previous.noteNode = entry.noteNode;
-    previous.item.append(previous.noteNode);
+    previous.bodyNode.append(previous.noteNode);
   }
   const training = getEntryTraining(entry) || getActiveTraining() || getSelectedTraining();
   if (!training) return previous;
@@ -3312,7 +3313,6 @@ function dedupeAssistantJournalEntry(entry) {
   }
   training.journalEntries.delete(entry.id);
   entry.item.remove();
-  scrollJournalToBottom();
   return previous;
 }
 
@@ -3357,13 +3357,13 @@ function appendLearnerReview(id, delta, options = {}) {
     if (normalizedDelta.startsWith(normalizedCurrent)) {
       entry.reviewRaw = delta;
       updateJournalReview(entry);
-      scrollJournalToBottom();
+      if (isJournalPinnedToBottom()) scrollJournalToBottom();
       return;
     }
   }
   entry.reviewRaw = current + delta;
   updateJournalReview(entry);
-  scrollJournalToBottom();
+  if (isJournalPinnedToBottom()) scrollJournalToBottom();
 }
 
 function validateAssistantWords(transcript, entryId = "") {
@@ -3404,38 +3404,26 @@ function addSpeechEntry(role, text) {
 function createJournalEntry({ id, role, title = "", text = "", tone = "normal", translatable = false, training = getJournalTraining() }) {
   if (!training) return null;
   const entryId = id || createJournalId(role);
+  const speakerName = title || getJournalSpeaker(role);
+
   const item = document.createElement("article");
   item.className = [
-    "journal-entry",
-    `journal-entry--${role}`,
-    tone !== "normal" ? `journal-entry--${tone}` : ""
+    "chat-message",
+    `chat-message--${role}`,
+    tone !== "normal" ? `chat-message--${tone}` : ""
   ]
     .filter(Boolean)
     .join(" ");
   item.dataset.entryId = entryId;
 
-  const head = document.createElement("div");
-  head.className = "journal-entry-head";
-
-  const meta = document.createElement("div");
-  meta.className = "journal-entry-meta";
-  const speaker = document.createElement("strong");
-  speaker.className = "journal-speaker";
-  speaker.textContent = title || getJournalSpeaker(role);
-  const time = document.createElement("span");
-  time.className = "journal-time";
-  time.textContent = formatJournalTime(new Date());
-  meta.append(speaker, time);
-
-  head.append(meta);
-
   const entry = {
     id: entryId,
     trainingId: training.id,
     role,
-    title: title || getJournalSpeaker(role),
+    title: speakerName,
     tone,
     item,
+    bodyNode: null,
     planStepIndex: training.planStepIndex,
     text: "",
     textNode: document.createElement("p"),
@@ -3462,34 +3450,69 @@ function createJournalEntry({ id, role, title = "", text = "", tone = "normal", 
     noteNode: null
   };
 
-  entry.textNode.className = role === "system" ? "journal-text" : "journal-text greek-text";
+  entry.textNode.className = role === "system" ? "chat-text" : "chat-text greek-text";
   if (role !== "system") entry.textNode.lang = "el";
-  entry.translationNode.className = "journal-translation";
+  entry.translationNode.className = "chat-translation";
   entry.translationNode.hidden = true;
 
-  if (translatable) {
-    const actions = document.createElement("div");
-    actions.className = "journal-actions";
-    if (role === "assistant") {
-      entry.helpButton = document.createElement("button");
-      entry.helpButton.type = "button";
-      entry.helpButton.className = "mini-button";
-      entry.helpButton.textContent = COPY.buttons.showMeaning;
-      entry.helpButton.disabled = true;
-      entry.helpButton.addEventListener("click", () => toggleJournalHelp(entryId));
-      actions.append(entry.helpButton);
+  const meta = document.createElement("div");
+  meta.className = "chat-meta";
+  const speaker = document.createElement("strong");
+  speaker.className = "chat-speaker";
+  speaker.textContent = speakerName;
+  const time = document.createElement("span");
+  time.className = "chat-time";
+  time.textContent = formatJournalTime(new Date());
+  meta.append(speaker, time);
+
+  if (role === "system") {
+    const card = document.createElement("div");
+    card.className = "chat-system-card";
+    card.append(meta, entry.textNode, entry.translationNode);
+    entry.bodyNode = card;
+    item.append(card);
+  } else {
+    const body = document.createElement("div");
+    body.className = "chat-body";
+    const bubble = document.createElement("div");
+    bubble.className = "chat-bubble";
+    bubble.append(entry.textNode, entry.translationNode);
+    entry.bodyNode = bubble;
+    body.append(meta, bubble);
+
+    if (translatable) {
+      const actions = document.createElement("div");
+      actions.className = "chat-actions";
+      if (role === "assistant") {
+        entry.helpButton = document.createElement("button");
+        entry.helpButton.type = "button";
+        entry.helpButton.className = "mini-button";
+        entry.helpButton.textContent = COPY.buttons.showMeaning;
+        entry.helpButton.disabled = true;
+        entry.helpButton.addEventListener("click", () => toggleJournalHelp(entryId));
+        actions.append(entry.helpButton);
+      }
+      entry.translateButton = document.createElement("button");
+      entry.translateButton.type = "button";
+      entry.translateButton.className = "mini-button";
+      entry.translateButton.textContent = COPY.buttons.showTranslation;
+      entry.translateButton.disabled = true;
+      entry.translateButton.addEventListener("click", () => toggleJournalTranslation(entryId));
+      actions.append(entry.translateButton);
+      body.append(actions);
     }
-    entry.translateButton = document.createElement("button");
-    entry.translateButton.type = "button";
-    entry.translateButton.className = "mini-button";
-    entry.translateButton.textContent = COPY.buttons.showTranslation;
-    entry.translateButton.disabled = true;
-    entry.translateButton.addEventListener("click", () => toggleJournalTranslation(entryId));
-    actions.append(entry.translateButton);
-    head.append(actions);
+
+    if (role === "assistant") {
+      const avatar = document.createElement("span");
+      avatar.className = "chat-avatar";
+      avatar.setAttribute("aria-hidden", "true");
+      avatar.textContent = (speakerName.trim()[0] || "Σ").toLocaleUpperCase("el-GR");
+      item.append(avatar, body);
+    } else {
+      item.append(body);
+    }
   }
 
-  item.append(head, entry.textNode, entry.translationNode);
   training.journalEntries.set(entryId, entry);
   updateJournalEntryText(entryId, text);
   if (training.id === state.selectedTrainingId) {
@@ -3498,36 +3521,64 @@ function createJournalEntry({ id, role, title = "", text = "", tone = "normal", 
   pruneJournalEntries(training);
   renderTrainingList();
   renderTrainingRecap(training);
-  scrollJournalToBottom(training);
   return entry;
 }
 
-function renderJournalEntries(training = getSelectedTraining()) {
+function renderJournalEntries(training = getSelectedTraining(), { forceScroll = false } = {}) {
   if (!training) {
     els.journalSubtitle.textContent = "Выберите или создайте тренировку.";
     els.trainingJournalList.replaceChildren();
+    state.renderedJournalTrainingId = "";
     return;
   }
 
   const plan = state.scenario?.scenario?.conversationPlan || [];
   const currentStepIndex = getCurrentJournalStepIndex(training, plan);
-  const visibleEntries = [...training.journalEntries.values()].filter(isJournalEntryVisible);
-  const currentEntries = visibleEntries.filter(
-    (entry) => getEntryStepIndex(entry, plan) === currentStepIndex
-  );
-  const previousEntries = visibleEntries.filter(
-    (entry) => getEntryStepIndex(entry, plan) < currentStepIndex
-  );
-  const technicalEntries = [...training.journalEntries.values()].filter(isTechnicalJournalEntry);
-
   els.journalSubtitle.textContent = formatJournalSubtitle(training, plan, currentStepIndex);
-  const nodes = [
-    createCurrentStepJournalSection(currentEntries, training, plan, currentStepIndex),
-    createPreviousStepsAccordion(previousEntries, training, plan, currentStepIndex),
-    createTechnicalEventsAccordion(technicalEntries)
-  ].filter(Boolean);
+
+  const shouldStick =
+    forceScroll ||
+    state.renderedJournalTrainingId !== training.id ||
+    isJournalPinnedToBottom();
+
+  const allEntries = [...training.journalEntries.values()];
+  const visibleEntries = allEntries.filter(isJournalEntryVisible);
+  const nodes = [];
+  let lastStepIndex = -1;
+  for (const entry of visibleEntries) {
+    const stepIndex = getEntryStepIndex(entry, plan);
+    if (plan.length && stepIndex !== lastStepIndex) {
+      nodes.push(createChatStepDivider(stepIndex, plan, training, currentStepIndex));
+      lastStepIndex = stepIndex;
+    }
+    nodes.push(entry.item);
+  }
+
+  if (!visibleEntries.length) {
+    nodes.push(createJournalEmptyState(getJournalEmptyText()));
+  }
+  if (state.journalFilter === "dialog") {
+    if (shouldShowAwaitingAnswer(training)) {
+      nodes.push(createAwaitingAnswerEntry());
+    }
+    const technicalBlock = createTechnicalEventsBlock(allEntries.filter(isTechnicalJournalEntry));
+    if (technicalBlock) nodes.push(technicalBlock);
+  }
+
   els.trainingJournalList.replaceChildren(...nodes);
-  scrollJournalToBottom(training);
+  state.renderedJournalTrainingId = training.id;
+  if (shouldStick) scrollJournalToBottom(training);
+}
+
+function isJournalPinnedToBottom() {
+  const list = els.trainingJournalList;
+  return list.scrollHeight - list.scrollTop - list.clientHeight < 120;
+}
+
+function getJournalEmptyText() {
+  if (state.journalFilter === "errors") return "Замечаний пока нет.";
+  if (state.journalFilter === "events") return "Событий пока нет.";
+  return "Реплики появятся после запуска тренировки.";
 }
 
 function isJournalEntryVisible(entry) {
@@ -3574,91 +3625,38 @@ function getEntryStepIndex(entry, plan = []) {
 function formatJournalSubtitle(training, plan, currentStepIndex) {
   const total = plan.length || Math.max(currentStepIndex + 1, 1);
   const step = plan[currentStepIndex];
-  const label = `Текущий шаг · Шаг ${Math.min(currentStepIndex + 1, total)} из ${total}`;
+  const label = `Шаг ${Math.min(currentStepIndex + 1, total)} из ${total}`;
   return step?.learnerTask ? `${label} · ${step.learnerTask}` : label;
 }
 
-function createCurrentStepJournalSection(entries, training, plan, currentStepIndex) {
-  const section = document.createElement("section");
-  section.className = "step-journal-section step-journal-section--current";
-
-  const head = document.createElement("div");
-  head.className = "step-journal-section-head";
+function createChatStepDivider(stepIndex, plan, training, currentStepIndex) {
+  const item = document.createElement("div");
+  item.className = "chat-step-divider";
+  if (stepIndex === currentStepIndex) item.classList.add("chat-step-divider--current");
   const label = document.createElement("span");
-  label.className = "field-label";
-  label.textContent = "Текущий шаг";
-  const title = document.createElement("strong");
-  title.textContent = formatStepTitle(currentStepIndex, plan);
-  head.append(label, title);
-
-  const body = document.createElement("div");
-  body.className = "step-journal-entries";
-  if (entries.length) {
-    body.append(...entries.map((entry) => entry.item));
-  } else {
-    body.append(createJournalEmptyState("Здесь появятся реплики и проверка текущего шага."));
-  }
-  if (shouldShowAwaitingAnswer(training)) {
-    body.append(createAwaitingAnswerEntry());
-  }
-
-  section.append(head, body);
-  return section;
-}
-
-function createPreviousStepsAccordion(entries, training, plan, currentStepIndex) {
-  const grouped = groupEntriesByStep(entries, plan);
-  const stepIndexes = [...grouped.keys()].filter((stepIndex) => stepIndex < currentStepIndex);
-  if (!stepIndexes.length) return null;
-
-  const section = document.createElement("section");
-  section.className = "previous-steps";
-  const title = document.createElement("h4");
-  title.textContent = "Предыдущие шаги";
-  section.append(title);
-
-  for (const stepIndex of stepIndexes) {
-    const details = document.createElement("details");
-    details.className = "previous-step";
-    const summary = document.createElement("summary");
+  label.className = "chat-step-divider-label";
+  label.textContent = formatStepTitle(stepIndex, plan);
+  item.append(label);
+  if (training?.planStepStatuses?.[stepIndex] === "completed") {
     const status = document.createElement("span");
-    status.className = "previous-step-status";
-    status.textContent = formatPreviousStepStatus(training, stepIndex);
-    const label = document.createElement("span");
-    label.textContent = formatStepTitle(stepIndex, plan);
-    summary.append(status, label);
-
-    const body = document.createElement("div");
-    body.className = "previous-step-entries";
-    body.append(...grouped.get(stepIndex).map((entry) => entry.item));
-    details.append(summary, body);
-    section.append(details);
+    status.className = "chat-step-divider-status";
+    status.textContent = "Готово";
+    item.append(status);
   }
-
-  return section;
+  return item;
 }
 
-function createTechnicalEventsAccordion(entries) {
+function createTechnicalEventsBlock(entries) {
   if (!entries.length) return null;
   const details = document.createElement("details");
-  details.className = "technical-events";
+  details.className = "chat-tech";
   const summary = document.createElement("summary");
-  summary.textContent = `Технические детали · ${entries.length}`;
+  summary.textContent = `Технические события · ${entries.length}`;
   const body = document.createElement("div");
-  body.className = "technical-events-list";
+  body.className = "chat-tech-list";
   body.append(...entries.map((entry) => entry.item));
   details.append(summary, body);
   return details;
-}
-
-function groupEntriesByStep(entries, plan = []) {
-  const grouped = new Map();
-  for (const entry of entries) {
-    const stepIndex = getEntryStepIndex(entry, plan);
-    if (!grouped.has(stepIndex)) grouped.set(stepIndex, []);
-    grouped.get(stepIndex).push(entry);
-  }
-  return grouped;
 }
 
 function formatStepTitle(stepIndex, plan = []) {
@@ -3667,14 +3665,9 @@ function formatStepTitle(stepIndex, plan = []) {
   return `Шаг ${Math.min(stepIndex + 1, total)} из ${total}${step?.learnerTask ? ` · ${step.learnerTask}` : ""}`;
 }
 
-function formatPreviousStepStatus(training, stepIndex) {
-  if (training?.planStepStatuses?.[stepIndex] === "completed") return "Готово";
-  return "Было";
-}
-
 function createJournalEmptyState(text) {
   const empty = document.createElement("p");
-  empty.className = "journal-empty-state";
+  empty.className = "chat-empty";
   empty.textContent = text;
   return empty;
 }
@@ -3691,21 +3684,16 @@ function shouldShowAwaitingAnswer(training) {
 
 function createAwaitingAnswerEntry() {
   const item = document.createElement("div");
-  item.className = "journal-awaiting-answer";
-  item.textContent = "Сейчас ожидается ваш ответ.";
-  return item;
-}
-
-function createJournalStepDivider(stepIndex, plan = []) {
-  const item = document.createElement("div");
-  item.className = "journal-step-divider";
-  const step = plan[stepIndex];
-  const total = plan.length || Math.max(stepIndex + 1, 1);
-  const label = document.createElement("span");
-  label.textContent = `Шаг ${Math.min(stepIndex + 1, total)} из ${total}`;
-  const title = document.createElement("strong");
-  title.textContent = step?.learnerTask || "Текущий ход тренировки";
-  item.append(label, title);
+  item.className = "chat-awaiting";
+  const dots = document.createElement("span");
+  dots.className = "chat-awaiting-dots";
+  dots.setAttribute("aria-hidden", "true");
+  for (let index = 0; index < 3; index += 1) {
+    dots.append(document.createElement("i"));
+  }
+  const text = document.createElement("span");
+  text.textContent = "Ваш ход — ответьте вслух.";
+  item.append(dots, text);
   return item;
 }
 
@@ -3734,7 +3722,7 @@ function removeJournalEntry(entryId, training = getSelectedTraining()) {
 }
 
 function updateJournalEntryText(entryId, text) {
-  const { entry } = findJournalEntry(entryId);
+  const { training, entry } = findJournalEntry(entryId);
   if (!entry) return;
   const value = cleanTranscriptText(text);
   entry.text = value;
@@ -3755,6 +3743,11 @@ function updateJournalEntryText(entryId, text) {
 
   if (entry.helpButton && entry.helpSource !== value) {
     resetJournalHelp(entry, value);
+  }
+
+  // Streaming transcripts grow the bubble: keep the view pinned to the bottom.
+  if (training?.id === state.selectedTrainingId && isJournalPinnedToBottom()) {
+    scrollJournalToBottom(training);
   }
 
   syncControls();
@@ -4032,15 +4025,15 @@ function renderJournalHelp(entry) {
       : entry.helpStage === 2
         ? COPY.buttons.showGreekReply
         : COPY.buttons.hideHint;
-  scrollJournalToBottom();
+  entry.item.scrollIntoView({ block: "nearest" });
 }
 
 function ensureJournalHelpNode(entry) {
   if (entry.helpNode) return;
   entry.helpNode = document.createElement("div");
-  entry.helpNode.className = "journal-help";
+  entry.helpNode.className = "chat-help";
   entry.helpNode.hidden = true;
-  entry.item.insertBefore(entry.helpNode, entry.translationNode);
+  entry.bodyNode.insertBefore(entry.helpNode, entry.translationNode);
 }
 
 function updateJournalHelpButton(entry, modelBusy = isModelBusy()) {
@@ -4088,10 +4081,10 @@ function buildAssistantHelpCacheKey(text, stepIndex) {
 function ensureJournalReview(entry) {
   if (entry.reviewNode) return;
   const review = document.createElement("div");
-  review.className = "journal-review";
+  review.className = "chat-review";
   const title = document.createElement("button");
   title.type = "button";
-  title.className = "journal-review-toggle";
+  title.className = "chat-review-toggle";
   title.textContent = "Разбор преподавателя";
   title.setAttribute("aria-expanded", "false");
   title.addEventListener("click", () => {
@@ -4099,7 +4092,7 @@ function ensureJournalReview(entry) {
     setJournalReviewCollapsed(entry, !entry.reviewCollapsed);
   });
   const summary = document.createElement("p");
-  summary.className = "journal-review-summary";
+  summary.className = "chat-review-summary";
   const text = document.createElement("p");
   review.append(title, summary, text);
   entry.reviewNode = review;
@@ -4108,7 +4101,7 @@ function ensureJournalReview(entry) {
   entry.reviewText = text;
   entry.reviewCollapsed = true;
   text.hidden = true;
-  entry.item.append(review);
+  entry.bodyNode.append(review);
 }
 
 function updateJournalReview(entry) {
@@ -4117,8 +4110,8 @@ function updateJournalReview(entry) {
   const hasIssues = reviewHasCorrections(text);
   entry.reviewText.textContent = text;
   entry.reviewSummary.textContent = summarizeReviewText(text, hasIssues);
-  entry.reviewNode.classList.toggle("journal-review--ok", !hasIssues);
-  entry.reviewNode.classList.toggle("journal-review--issues", hasIssues);
+  entry.reviewNode.classList.toggle("chat-review--ok", !hasIssues);
+  entry.reviewNode.classList.toggle("chat-review--issues", hasIssues);
   if (!entry.reviewUserToggled) {
     setJournalReviewCollapsed(entry, true);
   }
@@ -4167,15 +4160,15 @@ function setJournalNote(entryId, text, tone = "normal") {
   }
   if (!entry.noteNode) {
     entry.noteNode = document.createElement("p");
-    entry.item.append(entry.noteNode);
+    entry.bodyNode.append(entry.noteNode);
   }
-  entry.noteNode.className = `journal-note ${tone === "warning" ? "journal-note--warning" : ""}`.trim();
+  entry.noteNode.className = `chat-note ${tone === "warning" ? "chat-note--warning" : ""}`.trim();
   entry.noteNode.textContent = text;
   entry.noteTone = tone;
 }
 
 function getJournalSpeaker(role) {
-  if (role === "assistant") return "Собеседник";
+  if (role === "assistant") return state.scenario?.scenario?.characterName || "Собеседник";
   if (role === "learner") return "Вы";
   return "Событие";
 }
@@ -4824,3 +4817,4 @@ async function parseJsonResponse(response) {
   }
   return data;
 }
+
