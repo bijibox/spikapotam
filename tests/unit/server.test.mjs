@@ -218,6 +218,27 @@ describe("сценарии и промпты", () => {
     assert.equal(app.selectRealtimeVoice({ characterGender: "female" }), "marin");
   });
 
+  test("buildRealtimeTurnDetection по умолчанию слушает терпеливо и не создаёт ответы сам", () => {
+    assert.deepEqual(app.buildRealtimeTurnDetection(), {
+      type: "semantic_vad",
+      eagerness: "low",
+      create_response: false,
+      interrupt_response: true
+    });
+  });
+
+  test("buildRealtimeTurnDetection поддерживает server_vad с настраиваемой тишиной", () => {
+    assert.deepEqual(
+      app.buildRealtimeTurnDetection({ type: "server_vad", silenceDurationMs: 3000 }),
+      {
+        type: "server_vad",
+        silence_duration_ms: 3000,
+        create_response: false,
+        interrupt_response: true
+      }
+    );
+  });
+
   test("finish_scenario отклоняет draft с неизвестными греческими словами", async () => {
     const knownWords = await app.readDictionary();
     const draft = makeValidScenarioDraft(knownWords);

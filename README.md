@@ -51,12 +51,26 @@ ASSISTANT_HELP_REASONING_EFFORT=none
 ASSISTANT_HELP_MAX_OUTPUT_TOKENS=520
 REALTIME_FEMALE_VOICE=marin
 REALTIME_MALE_VOICE=cedar
+REALTIME_VAD_TYPE=semantic_vad
+REALTIME_VAD_EAGERNESS=low
+REALTIME_VAD_SILENCE_MS=2500
 ```
 
 API key используется только сервером. Браузер не получает ключ.
 
 При создании сценария Spikapotam выбирает пол собеседника. Голосовая тренировка берёт
 `REALTIME_FEMALE_VOICE` для женского собеседника и `REALTIME_MALE_VOICE` для мужского.
+
+## Определение конца реплики
+
+Ученику нужны длинные паузы, поэтому распознавание конца реплики настроено терпеливо:
+
+- `REALTIME_VAD_TYPE` — `semantic_vad` (по умолчанию) или `server_vad`;
+- `REALTIME_VAD_EAGERNESS` — для `semantic_vad`: `low` (по умолчанию, ждёт дольше), `medium`, `high`, `auto`;
+- `REALTIME_VAD_SILENCE_MS` — для `server_vad`: длительность тишины в миллисекундах до конца реплики (по умолчанию 2500).
+
+Дополнительно клиент склеивает куски распознанной речи: после паузы у ученика есть
+ещё ~2,5 секунды, чтобы продолжить фразу, прежде чем собеседник начнёт отвечать.
 
 ## Активный словарь
 

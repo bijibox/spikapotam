@@ -41,6 +41,18 @@ const REALTIME_VOICE_BY_GENDER = {
   female: process.env.REALTIME_FEMALE_VOICE || REALTIME_DEFAULT_VOICE,
   male: process.env.REALTIME_MALE_VOICE || "cedar"
 };
+// Ученику нужны длинные паузы: по умолчанию semantic_vad с низкой "нетерпеливостью".
+const REALTIME_VAD_TYPE = parseEnumValue(
+  process.env.REALTIME_VAD_TYPE,
+  ["semantic_vad", "server_vad"],
+  "semantic_vad"
+);
+const REALTIME_VAD_EAGERNESS = parseEnumValue(
+  process.env.REALTIME_VAD_EAGERNESS,
+  ["low", "medium", "high", "auto"],
+  "low"
+);
+const REALTIME_VAD_SILENCE_MS = parsePositiveInteger(process.env.REALTIME_VAD_SILENCE_MS, 2500);
 const SAFETY_IDENTIFIER =
   process.env.OPENAI_SAFETY_IDENTIFIER ||
   crypto.createHash("sha256").update("spikapotam-local-user").digest("hex");
@@ -681,12 +693,7 @@ async function handleRealtimeSession(req, res, scenarioId) {
           model: REALTIME_TRANSCRIPTION_MODEL,
           language: "el"
         },
-        turn_detection: {
-          type: "semantic_vad",
-          eagerness: "medium",
-          create_response: false,
-          interrupt_response: true
-        }
+        turn_detection: buildRealtimeTurnDetection()
       },
       output: {
         voice: realtimeVoice
@@ -3342,10 +3349,37 @@ function resolvePublicPath(urlPathname) {
   return filePath;
 }
 
+function buildRealtimeTurnDetection({
+  type = REALTIME_VAD_TYPE,
+  eagerness = REALTIME_VAD_EAGERNESS,
+  silenceDurationMs = REALTIME_VAD_SILENCE_MS
+} = {}) {
+  // Ответ создаёт клиент после транскрипции, поэтому create_response всегда выключен.
+  if (type === "server_vad") {
+    return {
+      type: "server_vad",
+      silence_duration_ms: silenceDurationMs,
+      create_response: false,
+      interrupt_response: true
+    };
+  }
+  return {
+    type: "semantic_vad",
+    eagerness,
+    create_response: false,
+    interrupt_response: true
+  };
+}
+
 function parsePositiveInteger(value, fallback) {
   const number = Number.parseInt(value, 10);
   if (!Number.isFinite(number) || number <= 0) return fallback;
   return number;
+}
+
+function parseEnumValue(value, allowed, fallback) {
+  const normalized = String(value || "").trim().toLowerCase();
+  return allowed.includes(normalized) ? normalized : fallback;
 }
 
 function parseNonNegativeInteger(value, fallback) {
@@ -3360,6 +3394,7 @@ export {
   startServer,
   buildKnownGreekVocabulary,
   buildRealtimeInstructions,
+  buildRealtimeTurnDetection,
   buildSafeStarter,
   cleanScenarioBrief,
   createEmptyScenarioDraft,

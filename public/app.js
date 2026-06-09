@@ -103,6 +103,8 @@ const COPY = {
 const EMPTY_TRANSCRIPT = "Ожидает реплику";
 const DICTIONARY_MIN_WORDS = 20;
 const REALTIME_RESPONSE_TIMEOUT_MS = 90_000;
+// Пауза, в течение которой ученик может продолжить фразу: куски транскрипции склеиваются в одну реплику.
+const LEARNER_TURN_GRACE_MS = 2_500;
 const JOURNAL_ENTRY_LIMIT = 100;
 const CACHE_ENTRY_LIMIT = 200;
 const FIXED_ASSISTANT_WORDS = ["δεν", "καταλαβαίνω"];
@@ -302,6 +304,8 @@ function createTrainingState(scenarioLesson, title) {
     realtimeResponseQueue: [],
     realtimeRequestsById: new Map(),
     realtimeResponseTimer: null,
+    pendingLearnerTurnParts: [],
+    learnerTurnTimer: null,
     voiceStateText: "Готова к запуску",
     voiceDetailText: "Тренировка создана"
   };
@@ -2063,6 +2067,21 @@ function sendInitialGreeting() {
   });
 }
 
+const REALTIME_EVENT_HANDLERS = {
+  "response.created": handleResponseCreatedEvent,
+  "input_audio_buffer.speech_started": handleSpeechStartedEvent,
+  "input_audio_buffer.speech_stopped": handleSpeechStoppedEvent,
+  "conversation.item.input_audio_transcription.completed": handleLearnerTranscriptionEvent,
+  "response.output_text.delta": handleLearnerReviewDeltaEvent,
+  "response.text.delta": handleLearnerReviewDeltaEvent,
+  "response.output_audio_transcript.delta": handleAssistantTranscriptDeltaEvent,
+  "response.audio_transcript.delta": handleAssistantTranscriptDeltaEvent,
+  "response.output_audio_transcript.done": handleAssistantTranscriptDoneEvent,
+  "response.audio_transcript.done": handleAssistantTranscriptDoneEvent,
+  "response.done": handleResponseDoneEvent,
+  error: handleRealtimeError
+};
+
 function handleRealtimeMessage(message) {
   const training = getActiveTraining();
   if (!training) return;
@@ -2072,83 +2091,132 @@ function handleRealtimeMessage(message) {
   } catch {
     return;
   }
+  const handler = REALTIME_EVENT_HANDLERS[event?.type];
+  if (handler) handler(event, training);
+}
 
-  if (event.type === "response.created" && event.response?.id) {
-    const metadata = getCreatedResponseMetadata(event.response);
-    if (metadata.clientRequestId && !training.realtimeRequestsById.has(metadata.clientRequestId)) {
-      return;
-    }
-    markRealtimeResponseCreated(event.response.id, metadata.clientRequestId);
-    training.responseMeta.set(event.response.id, metadata);
+function handleResponseCreatedEvent(event, training) {
+  if (!event.response?.id) return;
+  const metadata = getCreatedResponseMetadata(event.response);
+  if (metadata.clientRequestId && !training.realtimeRequestsById.has(metadata.clientRequestId)) {
+    return;
   }
+  markRealtimeResponseCreated(event.response.id, metadata.clientRequestId);
+  training.responseMeta.set(event.response.id, metadata);
+}
 
-  if (event.type === "input_audio_buffer.speech_started" && !training.scenarioFinished) {
-    training.voiceStateText = COPY.status.listening;
+function handleSpeechStartedEvent(event, training) {
+  // Ученик снова заговорил: не закрываем ход, ждём следующую транскрипцию.
+  holdLearnerTurn(training);
+  if (training.scenarioFinished) return;
+  training.voiceStateText = COPY.status.listening;
+  renderSelectedTraining();
+}
+
+function handleSpeechStoppedEvent(event, training) {
+  if (training.scenarioFinished) return;
+  // Остаёмся в режиме «Слушает»: ученик может продолжить фразу после паузы.
+  training.voiceStateText = COPY.status.listening;
+  renderSelectedTraining();
+}
+
+function handleLearnerTranscriptionEvent(event, training) {
+  queueLearnerTranscript(event.transcript || "", training);
+}
+
+function handleLearnerReviewDeltaEvent(event) {
+  if (isStaleRealtimeEventResponseId(event.response_id || event.response?.id || "")) return;
+  appendLearnerReview(event.response_id || event.item_id || "text", event.delta || "");
+}
+
+function handleAssistantTranscriptDeltaEvent(event) {
+  if (isStaleRealtimeEventResponseId(event.response_id || event.response?.id || "")) return;
+  appendAssistantTranscriptDelta(event);
+}
+
+function handleAssistantTranscriptDoneEvent(event, training) {
+  if (isStaleRealtimeEventResponseId(event.response_id || event.response?.id || "")) return;
+  finishAssistantTranscript(event);
+  if (!training.scenarioFinished && !training.finalReplyRequested) {
+    training.voiceStateText = COPY.status.live;
     renderSelectedTraining();
-  }
-
-  if (event.type === "input_audio_buffer.speech_stopped" && !training.scenarioFinished) {
-    training.voiceStateText = COPY.status.processing;
-    renderSelectedTraining();
-  }
-
-  if (event.type === "conversation.item.input_audio_transcription.completed") {
-    handleUserTranscript(event.transcript || "");
-  }
-
-  if (event.type === "response.output_text.delta" || event.type === "response.text.delta") {
-    if (isStaleRealtimeEventResponseId(event.response_id || event.response?.id || "")) return;
-    appendLearnerReview(event.response_id || event.item_id || "text", event.delta || "");
-  }
-
-  if (
-    event.type === "response.output_audio_transcript.delta" ||
-    event.type === "response.audio_transcript.delta"
-  ) {
-    if (isStaleRealtimeEventResponseId(event.response_id || event.response?.id || "")) return;
-    appendAssistantTranscriptDelta(event);
-  }
-
-  if (
-    event.type === "response.output_audio_transcript.done" ||
-    event.type === "response.audio_transcript.done"
-  ) {
-    if (isStaleRealtimeEventResponseId(event.response_id || event.response?.id || "")) return;
-    finishAssistantTranscript(event);
-    if (!training.scenarioFinished && !training.finalReplyRequested) {
-      training.voiceStateText = COPY.status.live;
-      renderSelectedTraining();
-    }
-  }
-
-  if (event.type === "response.done") {
-    const responseId = event.response?.id || "";
-    const metadata = getResponseMetadata(event.response);
-    if (isStaleRealtimeResponse(responseId, metadata)) {
-      if (responseId) training.responseMeta.delete(responseId);
-      return;
-    }
-    captureResponseDone(event);
-    finishRealtimeResponse(responseId);
-    if (metadata.kind === "final_reply") {
-      markScenarioFinished();
-    } else if (!training.scenarioFinished && !training.finalReplyRequested) {
-      training.voiceStateText = COPY.status.live;
-      renderSelectedTraining();
-    }
-  }
-
-  if (event.type === "error") {
-    handleRealtimeError(event);
   }
 }
 
-async function handleUserTranscript(transcript) {
-  const training = getActiveTraining();
+function handleResponseDoneEvent(event, training) {
+  const responseId = event.response?.id || "";
+  const metadata = getResponseMetadata(event.response);
+  if (isStaleRealtimeResponse(responseId, metadata)) {
+    if (responseId) training.responseMeta.delete(responseId);
+    return;
+  }
+  captureResponseDone(event);
+  finishRealtimeResponse(responseId);
+  if (metadata.kind === "final_reply") {
+    markScenarioFinished();
+  } else if (!training.scenarioFinished && !training.finalReplyRequested) {
+    training.voiceStateText = COPY.status.live;
+    renderSelectedTraining();
+  }
+}
+
+function queueLearnerTranscript(transcript, training = getActiveTraining()) {
+  if (!training) return;
+  const part = cleanTranscriptText(transcript);
+  if (part) training.pendingLearnerTurnParts.push(part);
+
+  if (training.scenarioFinished || training.finalReplyRequested) {
+    commitLearnerTurn(training);
+    return;
+  }
+
+  training.learnerTranscriptText = training.pendingLearnerTurnParts.join(" ") || EMPTY_TRANSCRIPT;
+  training.voiceStateText = COPY.status.listening;
+  training.voiceDetailText = "Пауза: можно продолжить фразу";
+  renderSelectedTraining();
+  armLearnerTurnTimer(training);
+}
+
+function armLearnerTurnTimer(training = getActiveTraining()) {
+  if (!training) return;
+  clearLearnerTurnTimer(training);
+  training.learnerTurnTimer = setTimeout(() => {
+    training.learnerTurnTimer = null;
+    commitLearnerTurn(training);
+  }, LEARNER_TURN_GRACE_MS);
+}
+
+function holdLearnerTurn(training = getActiveTraining()) {
+  clearLearnerTurnTimer(training);
+}
+
+function clearLearnerTurnTimer(training = getActiveTraining()) {
+  if (!training?.learnerTurnTimer) return;
+  clearTimeout(training.learnerTurnTimer);
+  training.learnerTurnTimer = null;
+}
+
+function clearPendingLearnerTurn(training = getActiveTraining()) {
+  if (!training) return;
+  clearLearnerTurnTimer(training);
+  training.pendingLearnerTurnParts = [];
+}
+
+function commitLearnerTurn(training = getActiveTraining()) {
+  if (!training) return;
+  clearLearnerTurnTimer(training);
+  const value = training.pendingLearnerTurnParts.join(" ");
+  training.pendingLearnerTurnParts = [];
+  training.voiceDetailText = "Realtime-сессия активна";
+  void processLearnerTurn(value, training);
+}
+
+async function processLearnerTurn(transcript, training = getActiveTraining()) {
   if (!training) return;
   const turnId = ++training.activeTurnId;
   const value = cleanTranscriptText(transcript);
   training.learnerTranscriptText = value || EMPTY_TRANSCRIPT;
+  if (value) training.voiceStateText = COPY.status.processing;
   renderSelectedTraining();
   if (!value) {
     addFeedback("Речь не распознана", "Повторите фразу ещё раз.", "warning");
@@ -2168,6 +2236,18 @@ async function handleUserTranscript(transcript) {
     addFeedback("Сценарий завершается", "Дождитесь финальной реплики собеседника.", "warning");
     return;
   }
+
+  const recognition = analyzeLearnerTurn(value);
+  const { entryId, queuedWords } = recordLearnerTurn(value, recognition, training);
+  requestCorrection(value, queuedWords, entryId, recognition);
+  if (recognition.poorlyRecognized) {
+    requestRecoveryReply("Фраза плохо распознана.");
+    return;
+  }
+  await routeLearnerTurn(value, entryId, turnId, training);
+}
+
+function analyzeLearnerTurn(value) {
   const recognition = analyzeLearnerRecognition(value);
   const scenarioNeededWords = getScenarioPlausibleUnknownWords(recognition.unknownWords);
   if (scenarioNeededWords.length) {
@@ -2175,14 +2255,19 @@ async function handleUserTranscript(transcript) {
     recognition.classification = "unknown_but_plausible";
     recognition.scenarioNeededWords = scenarioNeededWords;
   }
+  return recognition;
+}
+
+function recordLearnerTurn(value, recognition, training) {
   const entry = addSpeechEntry("learner", value);
+  if (!entry) return { entryId: "", queuedWords: [] };
   if (recognition.poorlyRecognized) {
     primePoorRecognitionReview(entry);
   } else {
     void updateSpokenWordCounts(value);
     prefetchJournalTranslation(entry);
   }
-  const queued = recognition.poorlyRecognized
+  const queuedWords = recognition.poorlyRecognized
     ? []
     : queueUnknownWordsForImport(
         recognition.scenarioNeededWords?.length
@@ -2195,23 +2280,22 @@ async function handleUserTranscript(transcript) {
       ...recognition.scenarioNeededWords
     ]);
   }
-  if (queued.length) {
+  if (queuedWords.length) {
     setJournalNote(
       entry.id,
       recognition.scenarioNeededWords?.length
-        ? `Сценарию нужно новое слово: ${queued.join(", ")}. Можно добавить его и продолжить.`
-        : `Новые слова перенесены в поле словаря: ${queued.join(", ")}`,
+        ? `Сценарию нужно новое слово: ${queuedWords.join(", ")}. Можно добавить его и продолжить.`
+        : `Новые слова перенесены в поле словаря: ${queuedWords.join(", ")}`,
       "warning"
     );
   } else if (recognition.poorlyRecognized) {
     setJournalNote(entry.id, buildPoorRecognitionNote(recognition), "warning");
   }
-  requestCorrection(transcript, queued, entry.id, recognition);
-  if (recognition.poorlyRecognized) {
-    requestRecoveryReply("Фраза плохо распознана.");
-    return;
-  }
-  const progress = await updatePlanProgressFromLearner(transcript, entry.id, turnId);
+  return { entryId: entry.id, queuedWords };
+}
+
+async function routeLearnerTurn(value, journalEntryId, turnId, training) {
+  const progress = await updatePlanProgressFromLearner(value, journalEntryId, turnId);
   if (turnId !== training.activeTurnId) return;
   if (isScenarioCompleteProgress(progress)) {
     requestFinalReply();
@@ -2874,6 +2958,7 @@ function clearRealtimeResponseTimer(training = getActiveTraining()) {
 function resetRealtimeResponseState(training = getActiveTraining() || getSelectedTraining()) {
   if (!training) return;
   clearRealtimeResponseTimer(training);
+  clearPendingLearnerTurn(training);
   training.realtimeResponseInFlight = false;
   training.activeRealtimeResponseId = "";
   training.activeRealtimeRequest = null;

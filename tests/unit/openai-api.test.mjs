@@ -206,7 +206,10 @@ function createMockOpenAiServer() {
       realtimeRequestCount += 1;
       const body = await readRawBody(req);
       assert.match(req.headers.authorization || "", /^Bearer unit-test-key$/);
-      assert.match(body.toString("utf8"), /name="session"/);
+      const bodyText = body.toString("utf8");
+      assert.match(bodyText, /name="session"/);
+      assert.match(bodyText, /"type":"semantic_vad"/);
+      assert.match(bodyText, /"eagerness":"low"/);
       res.writeHead(200, {
         "Content-Type": "application/sdp",
         "Cache-Control": "no-store"
