@@ -63,6 +63,8 @@ test("загружает словарь и фильтрует список сл�
 
   await expect(page.getByRole("heading", { name: /Голосовая практика греческого/ })).toBeVisible();
   await expect(page.locator("#voiceDetail")).toHaveText("Сервис готов");
+  await expect(page.locator("#readinessStatus")).toHaveText("Готово к сценарию");
+  await expect(page.locator("#readinessWordCount")).toHaveText("20");
   await expect(page.locator("#wordCount")).toHaveText("20");
   await openContextDrawer(page, "words");
   await expect(page.getByText("καλημέρα")).toBeVisible();
@@ -98,6 +100,8 @@ test("создает сценарий, показывает план и пере
 
   await expect(page.locator("#trainingList")).toContainText("Тренировка 1 · не начата · 0/4 шагов · 0 записей");
   await expect(page.locator("#trainingSummary")).toContainText("Тренировка 1 · не начата · 0/4 шагов · 0 записей");
+  await expect(page.locator("#trainingRecap")).toContainText("0 из 4 шагов");
+  await expect(page.locator("#recapMetricWords")).toHaveText("0/8");
   await expect(page.locator("#assistantTranscript")).toHaveText("γεια σου;");
   await expect(page.locator("#currentStepTitle")).toHaveText("Поздороваться.");
   await expect(page.locator("#currentStepQuestion")).toHaveText("Поздоровайтесь коротко.");

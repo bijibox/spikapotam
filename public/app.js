@@ -62,7 +62,20 @@ const els = {
   assistantTranslation: document.querySelector("#assistantTranslation"),
   translateAssistantButton: document.querySelector("#translateAssistantButton"),
   remoteAudio: document.querySelector("#remoteAudio"),
-  voiceOrbit: document.querySelector(".voice-orbit")
+  voiceOrbit: document.querySelector(".voice-orbit"),
+  readinessPanel: document.querySelector("#readinessPanel"),
+  readinessStatus: document.querySelector("#readinessStatus"),
+  readinessDetail: document.querySelector("#readinessDetail"),
+  readinessWordCount: document.querySelector("#readinessWordCount"),
+  readinessTrainingCount: document.querySelector("#readinessTrainingCount"),
+  readinessProgress: document.querySelector("#readinessProgress"),
+  trainingRecap: document.querySelector("#trainingRecap"),
+  trainingRecapTitle: document.querySelector("#trainingRecapTitle"),
+  trainingRecapDetail: document.querySelector("#trainingRecapDetail"),
+  trainingRecapFocus: document.querySelector("#trainingRecapFocus"),
+  recapMetricProgress: document.querySelector("#recapMetricProgress"),
+  recapMetricWords: document.querySelector("#recapMetricWords"),
+  recapMetricIssues: document.querySelector("#recapMetricIssues")
 };
 
 const COPY = {
@@ -88,6 +101,7 @@ const COPY = {
 };
 
 const EMPTY_TRANSCRIPT = "Ожидает реплику";
+const DICTIONARY_MIN_WORDS = 20;
 const REALTIME_RESPONSE_TIMEOUT_MS = 90_000;
 const JOURNAL_ENTRY_LIMIT = 100;
 const CACHE_ENTRY_LIMIT = 200;
@@ -108,6 +122,11 @@ const state = {
     validationErrors: [],
     partialDraft: null,
     restartCount: 0
+  },
+  apiStatus: {
+    loaded: false,
+    hasOpenAIKey: false,
+    assistantName: "Spikapotam"
   },
   pc: null,
   dc: null,
@@ -130,6 +149,8 @@ async function init() {
   bindEvents();
   setContextTab(state.activeContextTab);
   setJournalFilter(state.journalFilter);
+  renderReadinessPanel();
+  renderTrainingRecap(null);
   refreshStatus();
   await loadDictionary();
 }
@@ -350,6 +371,7 @@ function syncControls() {
   const realtimeActive = hasRealtimeSession();
   const selectedTraining = getSelectedTraining();
   const activeTraining = getActiveTraining();
+  const readiness = getReadinessState();
   const activeTrainingRunning = hasActiveTraining();
   const activeBlocksNewTraining = Boolean(
     activeTrainingRunning || state.startingRealtime || realtimeActive
@@ -362,11 +384,17 @@ function syncControls() {
   );
 
   els.createScenarioButton.disabled =
-    state.creatingScenario || state.startingRealtime || modelBusy || activeTrainingRunning;
+    state.creatingScenario ||
+    state.startingRealtime ||
+    modelBusy ||
+    activeTrainingRunning ||
+    !readiness.canCreateScenario;
   els.createScenarioButton.setAttribute("aria-busy", String(state.creatingScenario));
   els.createScenarioButton.title = activeTrainingRunning
     ? "Остановите текущую тренировку, чтобы создать новый сценарий."
-    : "";
+    : readiness.canCreateScenario
+      ? ""
+      : readiness.blockReason;
   els.createScenarioButton.textContent = state.creatingScenario
     ? state.scenarioGeneration.status || "Создаю сценарий"
     : COPY.buttons.createScenario;
@@ -385,6 +413,7 @@ function syncControls() {
   els.startTrainingButton.disabled =
     !selectedTraining ||
     selectedTraining.status === "completed" ||
+    !readiness.canUseOpenAi ||
     state.startingRealtime ||
     realtimeActive ||
     modelBusy ||
@@ -393,7 +422,9 @@ function syncControls() {
   els.startTrainingButton.setAttribute("aria-busy", String(state.startingRealtime));
   els.startTrainingButton.title = activeBlocksSelectedStart
     ? "Остановите текущую тренировку, чтобы запустить другую."
-    : "";
+    : readiness.canUseOpenAi
+      ? ""
+      : readiness.blockReason;
   els.startTrainingButton.textContent = state.startingRealtime
     ? COPY.status.connecting
     : selectedTraining?.status === "stopped"
@@ -418,7 +449,11 @@ function syncControls() {
   els.resetWordsButton.textContent = state.loadingDictionary ? "Обновление" : "Обновить список";
 
   els.addWordButton.disabled =
-    state.importingWords || state.loadingDictionary || modelBusy || !els.wordImportInput.value.trim();
+    state.importingWords ||
+    state.loadingDictionary ||
+    modelBusy ||
+    !readiness.canUseOpenAi ||
+    !els.wordImportInput.value.trim();
   els.addWordButton.setAttribute("aria-busy", String(state.importingWords));
   els.addWordButton.textContent = state.importingWords ? "Добавление" : COPY.buttons.addWords;
   els.addNeededWordsButton.hidden = !selectedTraining?.pendingScenarioWords.length;
@@ -426,6 +461,7 @@ function syncControls() {
     state.importingWords ||
     state.loadingDictionary ||
     modelBusy ||
+    !readiness.canUseOpenAi ||
     !selectedTraining ||
     !els.wordImportInput.value.trim();
   els.addNeededWordsButton.setAttribute("aria-busy", String(state.importingWords));
@@ -438,6 +474,7 @@ function syncControls() {
   syncJournalTranslationButtons(modelBusy);
   syncJournalHelpButtons(modelBusy);
   syncWordRemoveButtons(modelBusy);
+  renderReadinessPanel();
 }
 
 function syncJournalTranslationButtons(modelBusy = isModelBusy()) {
@@ -465,25 +502,167 @@ function syncWordRemoveButtons(modelBusy = isModelBusy()) {
   }
 }
 
+function getReadinessState() {
+  if (!state.apiStatus.loaded) {
+    return {
+      tone: "checking",
+      title: "Проверка",
+      detail: "Сервис и словарь загружаются.",
+      blockReason: "Дождитесь проверки сервиса.",
+      canUseOpenAi: false,
+      canCreateScenario: false
+    };
+  }
+
+  if (!state.apiStatus.hasOpenAIKey) {
+    return {
+      tone: "blocked",
+      title: "Ключ не подключен",
+      detail: "OPENAI_API_KEY не найден.",
+      blockReason: "Для этой операции нужен OPENAI_API_KEY.",
+      canUseOpenAi: false,
+      canCreateScenario: false
+    };
+  }
+
+  if (state.loadingDictionary) {
+    return {
+      tone: "checking",
+      title: "Обновляю словарь",
+      detail: "Активные слова загружаются.",
+      blockReason: "Дождитесь загрузки словаря.",
+      canUseOpenAi: true,
+      canCreateScenario: false
+    };
+  }
+
+  if (state.words.length < DICTIONARY_MIN_WORDS) {
+    const missing = DICTIONARY_MIN_WORDS - state.words.length;
+    return {
+      tone: "warning",
+      title: "Мало слов",
+      detail: `До минимума не хватает ${missing} ${getRussianPlural(missing, "слова", "слов", "слов")}.`,
+      blockReason: `Для сценария нужно минимум ${DICTIONARY_MIN_WORDS} слов.`,
+      canUseOpenAi: true,
+      canCreateScenario: false
+    };
+  }
+
+  if (state.creatingScenario) {
+    return {
+      tone: "working",
+      title: "Сценарий собирается",
+      detail: state.scenarioGeneration.status || "Идёт подготовка.",
+      blockReason: "Сценарий уже создаётся.",
+      canUseOpenAi: true,
+      canCreateScenario: false
+    };
+  }
+
+  const selectedTraining = getSelectedTraining();
+  if (hasActiveTraining()) {
+    return {
+      tone: "live",
+      title: "Тренировка идёт",
+      detail: formatSelectedTrainingSummary(getActiveTraining() || selectedTraining),
+      blockReason: "Остановите текущую тренировку.",
+      canUseOpenAi: true,
+      canCreateScenario: false
+    };
+  }
+
+  if (selectedTraining?.status === "completed") {
+    return {
+      tone: "ready",
+      title: "Попытка завершена",
+      detail: formatSelectedTrainingSummary(selectedTraining),
+      blockReason: "",
+      canUseOpenAi: true,
+      canCreateScenario: true
+    };
+  }
+
+  if (selectedTraining) {
+    return {
+      tone: "ready",
+      title: selectedTraining.status === "stopped" ? "Можно продолжить" : "Готово к речи",
+      detail: formatSelectedTrainingSummary(selectedTraining),
+      blockReason: "",
+      canUseOpenAi: true,
+      canCreateScenario: true
+    };
+  }
+
+  if (state.scenario) {
+    return {
+      tone: "ready",
+      title: "Сценарий готов",
+      detail: state.scenario.scenario?.topicTitle || "Можно создать тренировку.",
+      blockReason: "",
+      canUseOpenAi: true,
+      canCreateScenario: true
+    };
+  }
+
+  return {
+    tone: "ready",
+    title: "Готово к сценарию",
+    detail: `${state.words.length} ${getRussianPlural(state.words.length, "слово", "слова", "слов")} в активном словаре.`,
+    blockReason: "",
+    canUseOpenAi: true,
+    canCreateScenario: true
+  };
+}
+
+function renderReadinessPanel() {
+  if (!els.readinessPanel) return;
+  const readiness = getReadinessState();
+  const selectedTraining = getSelectedTraining();
+
+  els.readinessPanel.className = `readiness-panel readiness-panel--${readiness.tone}`;
+  els.readinessStatus.textContent = readiness.title;
+  els.readinessDetail.textContent = readiness.detail;
+  els.readinessWordCount.textContent = String(state.words.length);
+  els.readinessTrainingCount.textContent = String(getCurrentScenarioTrainings().length);
+  els.readinessProgress.textContent = selectedTraining ? formatTrainingProgress(selectedTraining).replace(" шагов", "") : "0/0";
+}
+
 async function refreshStatus() {
   try {
     const status = await getJson("/api/status");
+    state.apiStatus = {
+      loaded: true,
+      hasOpenAIKey: Boolean(status.hasOpenAIKey),
+      assistantName: status.assistantName || "Spikapotam"
+    };
     els.voiceDetail.textContent = status.hasOpenAIKey
       ? "Сервис готов"
       : "Ключ OpenAI не настроен";
   } catch (error) {
+    state.apiStatus = {
+      loaded: true,
+      hasOpenAIKey: false,
+      assistantName: "Spikapotam"
+    };
+    els.voiceDetail.textContent = "Сервис недоступен";
     addFeedback("Ошибка", error.message, "error");
+  } finally {
+    renderReadinessPanel();
+    syncControls();
   }
 }
 
 async function createScenarioWithProgress(options = {}) {
   const { stopActiveSession = true, allowWhileStarting = false } = options;
+  const readiness = getReadinessState();
   if (
     state.creatingScenario ||
     (!allowWhileStarting && state.startingRealtime) ||
     hasActiveTraining() ||
-    isModelBusy()
+    isModelBusy() ||
+    !readiness.canCreateScenario
   ) {
+    if (!readiness.canCreateScenario) renderSelectedTraining(readiness.blockReason);
     return false;
   }
 
@@ -1001,6 +1180,7 @@ function renderTrainingList() {
       return button;
     })
   );
+  renderReadinessPanel();
 }
 
 function selectTraining(trainingId) {
@@ -1020,6 +1200,7 @@ function renderSelectedTraining(message = "") {
     els.trainingSummary.textContent =
       message || (state.scenario ? "Создайте тренировку по готовому сценарию." : "Создайте сценарий, затем отдельную тренировку.");
     renderJournalEntries(null);
+    renderTrainingRecap(null);
     updateTrainingTopBar(null, message);
     renderCurrentStepStatus(state.scenario?.scenario?.conversationPlan || []);
     renderTrainingLiveState(null);
@@ -1029,6 +1210,7 @@ function renderSelectedTraining(message = "") {
   els.trainingSummary.textContent = message || formatSelectedTrainingSummary(training);
   updateTrainingTopBar(training, message);
   renderJournalEntries(training);
+  renderTrainingRecap(training);
   renderCurrentStepStatus(state.scenario?.scenario?.conversationPlan || [], training);
   renderTrainingLiveState(training);
 }
@@ -1129,6 +1311,121 @@ function formatSelectedTrainingSummary(training) {
     parts.push("Остановите текущую тренировку, чтобы запустить эту.");
   }
   return parts.join(" · ");
+}
+
+function renderTrainingRecap(training = getSelectedTraining()) {
+  if (!els.trainingRecap) return;
+  if (!training) {
+    els.trainingRecap.hidden = true;
+    return;
+  }
+
+  const metrics = getTrainingRecapMetrics(training);
+  els.trainingRecap.hidden = false;
+  els.trainingRecap.className = `training-recap training-recap--${training.status || "draft"}`;
+  els.trainingRecapTitle.textContent =
+    training.status === "completed" ? "Итог попытки" : training.title;
+  els.trainingRecapDetail.textContent = metrics.detail;
+  els.trainingRecapFocus.textContent = metrics.focus;
+  els.recapMetricProgress.textContent = `${metrics.completedSteps}/${metrics.totalSteps}`;
+  els.recapMetricWords.textContent = `${metrics.spokenTargetWords.length}/${metrics.targetWordCount}`;
+  els.recapMetricIssues.textContent = String(metrics.issueCount);
+}
+
+function getTrainingRecapMetrics(training) {
+  const plan = state.scenario?.scenario?.conversationPlan || [];
+  const totalSteps = plan.length;
+  const completedSteps = getCompletedTrainingStepCount(training, totalSteps);
+  const spokenTargetWords = getTrainingSpokenTargetWords(training);
+  const targetWordCount = state.scenario?.scenario?.targetWords?.length || 0;
+  const issueCount = getTrainingIssueCount(training);
+  const journalCount = training.journalEntries.size;
+  const detail = [
+    `${completedSteps} из ${totalSteps || 0} ${getRussianPlural(totalSteps || 0, "шага", "шагов", "шагов")}`,
+    formatJournalCount(journalCount),
+    issueCount
+      ? `${issueCount} ${getRussianPlural(issueCount, "замечание", "замечания", "замечаний")}`
+      : "без замечаний"
+  ].join(" · ");
+
+  return {
+    completedSteps,
+    totalSteps,
+    spokenTargetWords,
+    targetWordCount,
+    issueCount,
+    detail,
+    focus: formatTrainingRecapFocus(training, spokenTargetWords)
+  };
+}
+
+function getCompletedTrainingStepCount(training, totalSteps) {
+  if (!training || !totalSteps) return 0;
+  return Math.min(
+    totalSteps,
+    Math.max(
+      training.planStepStatuses.filter((status) => status === "completed").length,
+      training.planStepIndex >= totalSteps ? totalSteps : 0
+    )
+  );
+}
+
+function getTrainingSpokenTargetWords(training) {
+  const targetWords = state.scenario?.scenario?.targetWords || [];
+  if (!training || !targetWords.length) return [];
+
+  const learnerText = [...training.journalEntries.values()]
+    .filter((entry) => entry.role === "learner")
+    .map((entry) => entry.text)
+    .join(" ");
+  const transcriptTokens = getGreekTokens(learnerText).map((token) => normalizeGreekWord(token));
+  const transcriptTokenSet = new Set(transcriptTokens);
+
+  return targetWords.filter((word) => {
+    const wordTokens = getGreekTokens(word).map((token) => normalizeGreekWord(token)).filter(Boolean);
+    if (!wordTokens.length) return false;
+    if (wordTokens.length === 1) return transcriptTokenSet.has(wordTokens[0]);
+    return findCoveredPhraseTokenIndexes(transcriptTokens, [wordTokens]).size >= wordTokens.length;
+  });
+}
+
+function getTrainingIssueCount(training) {
+  if (!training) return 0;
+  let issueCount = 0;
+  for (const entry of training.journalEntries.values()) {
+    if (
+      entry.tone === "warning" ||
+      entry.tone === "error" ||
+      entry.noteTone === "warning" ||
+      reviewHasCorrections(normalizeReviewText(entry.reviewRaw))
+    ) {
+      issueCount += 1;
+    }
+  }
+  return issueCount;
+}
+
+function formatTrainingRecapFocus(training, spokenTargetWords = getTrainingSpokenTargetWords(training)) {
+  if (!training) return "";
+  if (training.pendingScenarioWords.length) {
+    return `Добавить в словарь: ${training.pendingScenarioWords.slice(0, 4).join(", ")}.`;
+  }
+
+  const spokenKeys = new Set(spokenTargetWords.map((word) => normalizeGreekWord(word)));
+  const remainingWords = (state.scenario?.scenario?.targetWords || [])
+    .filter((word) => !spokenKeys.has(normalizeGreekWord(word)))
+    .slice(0, 4);
+  if (remainingWords.length) {
+    return `Фокус: ${remainingWords.join(" · ")}.`;
+  }
+
+  if (training.status === "completed") {
+    return "Все целевые слова этой попытки прозвучали.";
+  }
+
+  const plan = state.scenario?.scenario?.conversationPlan || [];
+  const currentStep = plan[training.planStepIndex];
+  return currentStep?.learnerTask || "Продолжайте текущий шаг.";
 }
 
 function formatTrainingListTitle(training) {
@@ -1558,7 +1855,11 @@ function getPlanStepStatus(index, totalSteps) {
 }
 
 async function startRealtime() {
-  if (state.startingRealtime || hasRealtimeSession() || isModelBusy()) return;
+  const readiness = getReadinessState();
+  if (state.startingRealtime || hasRealtimeSession() || isModelBusy() || !readiness.canUseOpenAi) {
+    if (!readiness.canUseOpenAi) renderSelectedTraining(readiness.blockReason);
+    return;
+  }
 
   const training = getSelectedTraining();
   if (!state.scenario || !training) {
@@ -3196,6 +3497,7 @@ function createJournalEntry({ id, role, title = "", text = "", tone = "normal", 
   }
   pruneJournalEntries(training);
   renderTrainingList();
+  renderTrainingRecap(training);
   scrollJournalToBottom(training);
   return entry;
 }
@@ -3820,6 +4122,7 @@ function updateJournalReview(entry) {
   if (!entry.reviewUserToggled) {
     setJournalReviewCollapsed(entry, true);
   }
+  renderTrainingRecap(getEntryTraining(entry));
 }
 
 function setJournalReviewCollapsed(entry, collapsed) {
@@ -4127,7 +4430,11 @@ function scrollJournalToBottom(training = getSelectedTraining()) {
 }
 
 async function addWordsFromImport() {
-  if (state.importingWords || state.loadingDictionary || isModelBusy()) return;
+  const readiness = getReadinessState();
+  if (state.importingWords || state.loadingDictionary || isModelBusy() || !readiness.canUseOpenAi) {
+    if (!readiness.canUseOpenAi) addFeedback("Активный словарь", readiness.blockReason, "warning");
+    return;
+  }
 
   const text = els.wordImportInput.value.trim();
   if (!text) return;

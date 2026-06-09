@@ -22,6 +22,28 @@
           <button id="createTrainingButton" class="ghost-button" type="button" disabled>Создать тренировку</button>
         </div>
 
+        <div id="readinessPanel" class="readiness-panel readiness-panel--checking" aria-label="Готовность приложения">
+          <div class="readiness-head">
+            <span class="field-label">Готовность</span>
+            <strong id="readinessStatus">Проверка</strong>
+            <p id="readinessDetail">Сервис и словарь загружаются.</p>
+          </div>
+          <div class="readiness-metrics" aria-label="Показатели готовности">
+            <span>
+              <strong id="readinessWordCount">0</strong>
+              <small>слов</small>
+            </span>
+            <span>
+              <strong id="readinessTrainingCount">0</strong>
+              <small>попыток</small>
+            </span>
+            <span>
+              <strong id="readinessProgress">0/0</strong>
+              <small>шагов</small>
+            </span>
+          </div>
+        </div>
+
         <div class="sidebar-note" aria-label="Фокус приложения">
           <span class="field-label">Фокус</span>
           <strong>Тренировка в центре</strong>
@@ -147,6 +169,29 @@
                     <p id="userTranscript" class="live-text" lang="el">Ожидает реплику</p>
                   </div>
                 </div>
+              </div>
+
+              <div id="trainingRecap" class="training-recap" hidden aria-live="polite">
+                <div class="training-recap-main">
+                  <span class="field-label">Сводка</span>
+                  <strong id="trainingRecapTitle">Попытка</strong>
+                  <p id="trainingRecapDetail">Данные появятся после создания тренировки.</p>
+                </div>
+                <div class="training-recap-metrics" aria-label="Сводка попытки">
+                  <span>
+                    <strong id="recapMetricProgress">0/0</strong>
+                    <small>шагов</small>
+                  </span>
+                  <span>
+                    <strong id="recapMetricWords">0</strong>
+                    <small>цель</small>
+                  </span>
+                  <span>
+                    <strong id="recapMetricIssues">0</strong>
+                    <small>замечаний</small>
+                  </span>
+                </div>
+                <p id="trainingRecapFocus" class="training-recap-focus"></p>
               </div>
             </section>
 
