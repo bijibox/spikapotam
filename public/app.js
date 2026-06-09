@@ -4503,7 +4503,10 @@ function createJournalId(prefix) {
 function scrollJournalToBottom(training = getSelectedTraining()) {
   if (training && training.id !== state.selectedTrainingId) return;
   requestAnimationFrame(() => {
-    els.trainingJournalList.scrollTop = els.trainingJournalList.scrollHeight;
+    els.trainingJournalList.scrollTo({
+      top: els.trainingJournalList.scrollHeight,
+      behavior: "auto",
+    });
   });
 }
 
