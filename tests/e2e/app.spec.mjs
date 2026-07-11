@@ -162,11 +162,12 @@ test("сохраняет удобный мобильный поток без г�
 
   const setupLayout = await page.evaluate(() => ({
     width: window.innerWidth,
+    height: window.innerHeight,
     scrollWidth: document.documentElement.scrollWidth,
     createButtonTop: document.querySelector("#createScenarioButton")?.getBoundingClientRect().top || 0
   }));
   expect(setupLayout.scrollWidth).toBeLessThanOrEqual(setupLayout.width);
-  expect(setupLayout.createButtonTop).toBeLessThan(1350);
+  expect(setupLayout.createButtonTop).toBeLessThan(setupLayout.height * 2);
 
   await page.getByRole("button", { name: "Собрать мой урок" }).click();
   await expect(page.getByRole("button", { name: "Начать урок" })).toBeVisible();
