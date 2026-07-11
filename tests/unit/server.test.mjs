@@ -256,11 +256,169 @@ describe("сценарии и промпты", () => {
     assert.equal(lessonBrief.durationMinutes, 8);
     assert.equal(lessonBrief.supportMode, "balanced");
     assert.equal(lessonBrief.generationMode, "fast");
+    assert.equal(lessonBrief.dialogueMode, "free");
     assert.equal(lessonBrief.preferredStepCount, 6);
     assert.equal(app.normalizeLessonBrief({ preferredStepCount: "" }).preferredStepCount, 5);
   });
 
-  test("lesson brief задает realtime тон поддержки", async () => {
+  test("выбор темы исключает недавнюю выполнимую семью", async () => {
+    const knownWords = await app.readDictionary();
+    const selected = app.selectScenarioTopicFamily(knownWords, [
+      {
+        topicFamily: "Заказ в кофейне",
+        topicTitle: "Заказ в кофейне: прошлый урок",
+        category: "food",
+        focusConcepts: ["τσαι"]
+      }
+    ]);
+
+    assert.notEqual(selected, "Заказ в кофейне");
+    assert.equal(app.isTopicFamilyFeasible(selected, knownWords), true);
+  });
+
+  test("видимый выбор A или B обязан принимать оба варианта", async () => {
+    const knownWords = await app.readDictionary();
+    const draft = makeValidScenarioDraft(knownWords);
+    const choice = draft.conversationPlan[1];
+    choice.assistantQuestionGreek = "καφέ ή τσάι;";
+    choice.slots[0].promptGreek = "καφέ ή τσάι;";
+    choice.slots[0].acceptedGreek = ["καφέ"];
+
+    const validation = app.validateScenarioDraft(draft, knownWords);
+
+    assert.equal(validation.ok, false);
+    assert.ok(validation.errors.some((error) => error.code === "choice_slot_missing_option"));
+  });
+
+  test("короткий ответ на выбор принимается и переводит к недостающей детали", async () => {
+    const knownWords = await app.readDictionary();
+    const goals = [
+      {
+        id: "order",
+        labelRu: "Заказать кофе и воду.",
+        required: true,
+        slots: [
+          {
+            id: "drink",
+            labelRu: "выбрать напиток",
+            required: true,
+            promptGreek: "καφέ ή τσάι;",
+            acceptedGreek: ["καφέ", "τσάι"]
+          },
+          {
+            id: "water",
+            labelRu: "назвать воду",
+            required: true,
+            promptGreek: "νερό;",
+            acceptedGreek: ["νερό"]
+          }
+        ],
+        exampleRepliesGreek: ["καφέ και νερό παρακαλώ"]
+      }
+    ];
+    const result = app.sanitizeScenarioTurnAssessment({
+      parsed: {
+        turnKind: "answer",
+        dialogueAction: "follow_user",
+        understoodIntentRu: "Выбран кофе.",
+        goalUpdates: [],
+        nextFocusGoalId: "order",
+        assistantReplyGreek: "καφέ ή τσάι;",
+        assistantReplyRu: "Кофе или чай?",
+        introducedPhrase: { greek: "", russian: "" },
+        review: {
+          languageVerdict: "natural",
+          taskVerdict: "not_applicable",
+          whatWorkedRu: "Ответ естественный.",
+          correctionRu: "",
+          betterGreek: "καφέ παρακαλώ",
+          explanationRu: "Выбран кофе.",
+          missingCriteriaRu: []
+        }
+      },
+      scenario: { starterGreek: "καφέ ή τσάι;" },
+      knownWords,
+      turnId: "turn-1",
+      goals,
+      progress: { activeGoalId: "order", coveredSlotsByGoal: {} },
+      transcript: "Καφέ παρακαλώ.",
+      recentDialogue: "Собеседник: καφέ ή τσάι;\nПользователь: Καφέ παρακαλώ."
+    });
+
+    assert.deepEqual(result.goalUpdates, [{ goalId: "order", coveredSlotIds: ["drink"] }]);
+    assert.equal(result.review.languageVerdict, "natural");
+    assert.equal(result.review.taskVerdict, "partial");
+    assert.equal(result.assistantReplyGreek, "νερό;");
+  });
+
+  test("ответ собеседника допускает только одну объявленную новую фразу", async () => {
+    const knownWords = await app.readDictionary();
+    const goals = [
+      {
+        id: "chat",
+        labelRu: "Продолжить знакомство.",
+        required: false,
+        slots: [
+          {
+            id: "hello",
+            labelRu: "поздороваться",
+            required: false,
+            promptGreek: "γεια σου;",
+            acceptedGreek: ["γεια"]
+          }
+        ],
+        exampleRepliesGreek: ["γεια σου"]
+      }
+    ];
+    const parsed = {
+      turnKind: "new_direction",
+      dialogueAction: "follow_user",
+      understoodIntentRu: "Продолжить знакомство.",
+      goalUpdates: [],
+      nextFocusGoalId: "chat",
+      assistantReplyGreek: "τι κάνεις;",
+      assistantReplyRu: "Как дела?",
+      introducedPhrase: { greek: "τι κάνεις", russian: "как дела" },
+      review: {
+        languageVerdict: "natural",
+        taskVerdict: "not_applicable",
+        whatWorkedRu: "Ответ понятен.",
+        correctionRu: "",
+        betterGreek: "",
+        explanationRu: "",
+        missingCriteriaRu: []
+      }
+    };
+
+    const result = app.sanitizeScenarioTurnAssessment({
+      parsed,
+      scenario: { starterGreek: "γεια σου;" },
+      knownWords,
+      turnId: "turn-new-phrase",
+      goals,
+      progress: { activeGoalId: "chat", coveredSlotsByGoal: {} },
+      transcript: "γεια σου",
+      recentDialogue: "Собеседник: γεια σου;\nПользователь: γεια σου"
+    });
+
+    assert.equal(result.assistantReplyGreek, "τι κάνεις;");
+    assert.deepEqual(result.introducedPhrase, { greek: "τι κάνεις", russian: "как дела" });
+  });
+
+  test("не кофейная тема не проходит с напиточным набором целей", async () => {
+    const knownWords = await app.readDictionary();
+    const draft = makeValidScenarioDraft(
+      knownWords,
+      "Поиск дороги к пляжу, аптеке или остановке"
+    );
+
+    const validation = app.validateScenarioDraft(draft, knownWords);
+
+    assert.equal(validation.ok, false);
+    assert.ok(validation.errors.some((error) => error.code === "topic_vocabulary_mismatch"));
+  });
+
+  test("realtime получает только контракт точного озвучивания", async () => {
     const knownWords = await app.readDictionary();
     const scenario = makeValidScenarioDraft(knownWords);
     const instructions = app.buildRealtimeInstructions(scenario, knownWords, {
@@ -269,12 +427,13 @@ describe("сценарии и промпты", () => {
       difficulty: "easy",
       durationMinutes: 5,
       supportMode: "guided",
+      dialogueMode: "guided",
       preferredStepCount: 4
     });
 
-    assert.match(instructions, /Режим поддержки: guided/);
-    assert.match(instructions, /Будь терпеливым, спокойным и ободряющим/);
-    assert.match(instructions, /Пользовательская цель: "Уверенно попросить чай"/);
+    assert.match(instructions, /Режим разговора: guided/);
+    assert.match(instructions, /произнеси её дословно один раз/i);
+    assert.doesNotMatch(instructions, /строгий план/i);
   });
 
   test("finish_scenario отклоняет draft с неизвестными греческими словами", async () => {
@@ -391,7 +550,7 @@ describe("защита и HTTP API", () => {
       hasOpenAIKey: false,
       assistantName: "Spikapotam"
     });
-    assert.equal(words.words.length, 20);
+    assert.equal(words.words.length, 23);
   });
 
   test("POST /api/words/spoken обновляет счетчики в файле словаря", async () => {
@@ -412,7 +571,7 @@ describe("защита и HTTP API", () => {
   test("POST /api/words/remove удаляет слово нормализованно", async () => {
     const result = await postJson("/api/words/remove", { greek: "ΚΑΛΗΜΕΡΑ" });
 
-    assert.equal(result.words.length, 19);
+    assert.equal(result.words.length, 22);
     assert.equal(result.words.some((word) => word.greek === "καλημέρα"), false);
   });
 
@@ -506,35 +665,62 @@ function makeValidScenarioDraft(knownWords, topicFamily = "Заказ в коф�
     learnerMission: "Поздороваться, попросить чай и уточнить количество.",
     starterGreek: "γεια σου;",
     conversationPlan: [
-      {
+      makeGoalStep("goal-1", {
         assistantMove: "Поздороваться и открыть заказ.",
         assistantQuestionGreek: "γεια σου;",
         learnerTask: "Поздороваться.",
-        completionSignal: "Ученик поздоровался."
-      },
-      {
+        completionSignal: "Ученик поздоровался.",
+        acceptedGreek: ["γεια"],
+        exampleGreek: "γεια σου"
+      }),
+      makeGoalStep("goal-2", {
         assistantMove: "Уточнить напиток.",
         assistantQuestionGreek: "τσάι;",
         learnerTask: "Попросить чай.",
-        completionSignal: "Ученик попросил чай."
-      },
-      {
+        completionSignal: "Ученик попросил чай.",
+        acceptedGreek: ["τσάι"],
+        exampleGreek: "θέλω τσάι"
+      }),
+      makeGoalStep("goal-3", {
         assistantMove: "Уточнить количество.",
         assistantQuestionGreek: "ένα;",
         learnerTask: "Назвать количество.",
-        completionSignal: "Ученик назвал количество."
-      },
-      {
+        completionSignal: "Ученик назвал количество.",
+        acceptedGreek: ["ένα"],
+        exampleGreek: "ένα"
+      }),
+      makeGoalStep("goal-4", {
         assistantMove: "Закрыть заказ.",
         assistantQuestionGreek: "ευχαριστώ;",
         learnerTask: "Поблагодарить.",
-        completionSignal: "Ученик поблагодарил."
-      }
+        completionSignal: "Ученик поблагодарил.",
+        acceptedGreek: ["ευχαριστώ"],
+        exampleGreek: "ευχαριστώ"
+      })
     ],
-    targetWords: ["γεια", "σου", "σας", "καλημέρα", "ευχαριστώ", "ναι", "όχι", "τσάι"],
+    targetWords: ["γεια", "σου", "καλημέρα", "ευχαριστώ", "ναι", "τσάι", "ένα", "θέλω"],
     difficulty: "easy"
   });
   return draft;
+}
+
+function makeGoalStep(id, step) {
+  const { acceptedGreek, exampleGreek, ...base } = step;
+  return {
+    ...base,
+    id,
+    required: true,
+    slots: [
+      {
+        id: `${id}-main`,
+        labelRu: step.learnerTask,
+        required: true,
+        promptGreek: step.assistantQuestionGreek,
+        acceptedGreek
+      }
+    ],
+    exampleRepliesGreek: [exampleGreek]
+  };
 }
 
 function makeRepeatingInvalidToolCalls(topicFamily) {

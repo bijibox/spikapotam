@@ -138,5 +138,26 @@
     "tag": "ответ",
     "addedAt": "2026-01-01T00:00:19.000Z",
     "spokenCount": 0
+  },
+  {
+    "greek": "ψωμί",
+    "russian": "хлеб",
+    "tag": "еда",
+    "addedAt": "2026-01-01T00:00:20.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "δρόμος",
+    "russian": "дорога",
+    "tag": "место",
+    "addedAt": "2026-01-01T00:00:21.000Z",
+    "spokenCount": 0
+  },
+  {
+    "greek": "πάω",
+    "russian": "иду",
+    "tag": "глагол",
+    "addedAt": "2026-01-01T00:00:22.000Z",
+    "spokenCount": 0
   }
 ]

@@ -64,8 +64,8 @@ test("загружает словарь и фильтрует список сл�
   await expect(page.getByRole("heading", { name: /Что хотите сказать по-гречески увереннее/ })).toBeVisible();
   await expect(page.locator("#voiceDetail")).toHaveText("Сервис готов");
   await expect(page.locator("#readinessStatus")).toHaveText("Можно начинать");
-  await expect(page.locator("#readinessWordCount")).toHaveText("20");
-  await expect(page.locator("#wordCount")).toHaveText("20");
+  await expect(page.locator("#readinessWordCount")).toHaveText("23");
+  await expect(page.locator("#wordCount")).toHaveText("23");
   await expect(page.getByRole("button", { name: /Удивите меня/ })).toHaveAttribute(
     "aria-pressed",
     "true"
@@ -83,16 +83,17 @@ test("загружает словарь и фильтрует список сл�
 test("собирает персональный урок и автоматически готовит первую попытку", async ({ page }) => {
   await page.goto(appBaseUrl);
 
-  await page.getByLabel("Ваша цель необязательно").fill("Хочу спокойно заказать чай и уточнить количество");
+  await page.getByLabel("Ваша цель необязательно").fill("Хочу спокойно купить хлеб и уточнить количество");
   await page.getByRole("button", { name: /Магазин/ }).click();
   await page.getByLabel("Длительность").selectOption("12");
   await page.getByLabel("Больше").check();
+  await page.getByLabel("По шагам").check();
   await page.getByLabel("Продуманный сюжет").check();
   await page.getByRole("button", { name: "Собрать мой урок" }).click();
 
   await expect(page.locator("#trainingTitle")).toContainText("Покупка в продуктовом магазине");
   await expect(page.locator("#characterName")).toHaveText("Мария");
-  await expect(page.locator("#targetWordsList")).toContainText("τσάι");
+  await expect(page.locator("#targetWordsList")).toContainText("ψωμί");
   await expect(page.locator("#learnerChecklist li")).toHaveCount(4);
   await expect(page.locator("#currentStepTitle")).toHaveText("Поздороваться.");
   await expect(page.locator("#trainingSummary")).toContainText("12 минут");
@@ -120,6 +121,12 @@ test("позволяет быстро пересобрать урок без о�
 
   await page.getByRole("button", { name: "Новый урок" }).click();
   await expect(page.getByRole("heading", { name: /Что хотите сказать/ })).toBeVisible();
+  await expect(page.getByLabel("Ваша цель необязательно")).toHaveValue("");
+  await expect(page.getByRole("button", { name: /Удивите меня/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByLabel("Свободно")).toBeChecked();
+  expect(
+    await page.evaluate(() => JSON.parse(localStorage.getItem("spikapotam.recentScenarios.v1") || "[]").length)
+  ).toBeGreaterThan(0);
   await page.getByRole("button", { name: /В городе/ }).click();
   await page.getByRole("button", { name: "Собрать мой урок" }).click();
 
@@ -137,12 +144,12 @@ test("импортирует новое слово и удаляет его из
   await page.getByPlaceholder("Например: μήλο, θέλω νερό").fill("μήλο");
   await page.getByRole("button", { name: "Добавить слова" }).click();
 
-  await expect(page.locator("#wordCount")).toHaveText("21");
+  await expect(page.locator("#wordCount")).toHaveText("24");
   await expect(page.locator("#wordsList").getByText("μήλο", { exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Удалить μήλο" }).click();
 
-  await expect(page.locator("#wordCount")).toHaveText("20");
+  await expect(page.locator("#wordCount")).toHaveText("23");
   await expect(page.locator("#wordsList").getByText("μήλο", { exact: true })).toHaveCount(0);
 });
 
@@ -170,6 +177,46 @@ test("сохраняет удобный мобильный поток без г�
   expect(lessonLayout.scrollWidth).toBeLessThanOrEqual(lessonLayout.width);
 });
 
+test("показывает разбор голосовой реплики сразу в свободном разговоре", async ({ page }) => {
+  await installFakeRealtime(page);
+  await page.goto(appBaseUrl);
+  await page.getByRole("button", { name: /Кафе/ }).click();
+  await page.getByRole("button", { name: "Собрать мой урок" }).click();
+
+  await expect(page.locator("#trainingProgressPill")).toHaveText("Свободный разговор");
+  await page.getByRole("button", { name: "Начать урок" }).click();
+  await expect(page.locator("#assistantTranscript")).toHaveText("γεια σου;");
+
+  await page.evaluate(() => {
+    window.__fakeRealtimeChannel.emit({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "γεια σου"
+    });
+  });
+  await expect(page.getByRole("button", { name: "Я закончил" })).toBeEnabled();
+  await page.getByRole("button", { name: "Я закончил" }).click();
+
+  await expect(page.locator("#latestTurnReview")).toBeVisible();
+  await expect(page.locator("#latestTurnReview")).toContainText("Язык: естественно");
+  await expect(page.locator("#latestTurnReview")).toContainText("Задача: выполнена");
+  await expect(page.locator("#assistantTranscript")).toHaveText("τσάι;");
+
+  await page.evaluate(() => {
+    window.__fakeRealtimeChannel.emit({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "ναι"
+    });
+  });
+  await expect(page.getByRole("button", { name: "Я закончил" })).toBeEnabled();
+  await page.getByRole("button", { name: "Я закончил" }).click();
+  await expect(page.locator("#latestTurnReview")).toContainText("Язык: естественно");
+
+  await page.locator(".journal-workspace").evaluate((element) => {
+    element.open = true;
+  });
+  await expect(page.locator(".chat-message--learner .chat-review")).toHaveCount(2);
+});
+
 async function openContextDrawer(page, name) {
   const dialog = page.getByRole("dialog", { name: "Материалы" });
   if (!(await dialog.isVisible())) {
@@ -178,8 +225,106 @@ async function openContextDrawer(page, name) {
   await page.locator(`button[data-context-tab="${name}"]`).click();
 }
 
+async function installFakeRealtime(page) {
+  await page.addInitScript(() => {
+    class FakeDataChannel extends EventTarget {
+      constructor() {
+        super();
+        this.readyState = "connecting";
+        this.responseSerial = 0;
+      }
+
+      emit(payload) {
+        this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
+      }
+
+      open() {
+        this.readyState = "open";
+        this.dispatchEvent(new Event("open"));
+      }
+
+      send(raw) {
+        const event = JSON.parse(raw);
+        if (event.type !== "response.create") return;
+        const responseId = `response-${++this.responseSerial}`;
+        const metadata = event.response?.metadata || {};
+        const instructions = event.response?.instructions || "";
+        const reply = instructions.match(/Точная реплика:\s*([^\n]+)/u)?.[1]?.trim() || "γεια σου;";
+        queueMicrotask(() => {
+          this.emit({ type: "response.created", response: { id: responseId, metadata } });
+          this.emit({
+            type: "response.output_audio_transcript.done",
+            response_id: responseId,
+            item_id: `item-${responseId}`,
+            transcript: reply
+          });
+          this.emit({
+            type: "response.done",
+            response: {
+              id: responseId,
+              metadata,
+              output: [
+                {
+                  id: `item-${responseId}`,
+                  content: [{ type: "audio", transcript: reply }]
+                }
+              ]
+            }
+          });
+        });
+      }
+
+      close() {
+        this.readyState = "closed";
+        this.dispatchEvent(new Event("close"));
+      }
+    }
+
+    class FakePeerConnection extends EventTarget {
+      constructor() {
+        super();
+        this.connectionState = "new";
+      }
+
+      createDataChannel() {
+        const channel = new FakeDataChannel();
+        window.__fakeRealtimeChannel = channel;
+        return channel;
+      }
+
+      addTrack() {}
+      async createOffer() {
+        return { type: "offer", sdp: "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n" };
+      }
+      async setLocalDescription() {}
+      async setRemoteDescription() {
+        this.connectionState = "connected";
+        window.__fakeRealtimeChannel.open();
+      }
+      close() {
+        this.connectionState = "closed";
+      }
+    }
+
+    Object.defineProperty(window, "RTCPeerConnection", { value: FakePeerConnection });
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: {
+        getUserMedia: async () => ({
+          getTracks: () => [{ stop() {} }]
+        })
+      }
+    });
+  });
+}
+
 function createMockOpenAiServer() {
   return http.createServer(async (req, res) => {
+    if (req.method === "POST" && req.url === "/realtime/calls") {
+      await readRawBody(req);
+      res.writeHead(200, { "Content-Type": "application/sdp" });
+      res.end("v=0\r\nmock-answer\r\n");
+      return;
+    }
     if (req.method !== "POST" || req.url !== "/responses") {
       sendJson(res, 404, { error: "not found" });
       return;
@@ -218,6 +363,31 @@ function createMockOpenAiServer() {
           reanchorQuestion: "",
           partialCredit: 1,
           reason: "Ответ закрывает шаг."
+        })
+      });
+      return;
+    }
+
+    if (schemaName === "greek_lesson_turn") {
+      sendJson(res, 200, {
+        output_text: JSON.stringify({
+          turnKind: "answer",
+          dialogueAction: "follow_user",
+          understoodIntentRu: "Ученик ответил.",
+          goalUpdates: [{ goalId: "goal-1", coveredSlotIds: ["goal-1-main"] }],
+          nextFocusGoalId: "goal-2",
+          assistantReplyGreek: "τσάι;",
+          assistantReplyRu: "Чай?",
+          introducedPhrase: { greek: "", russian: "" },
+          review: {
+            languageVerdict: "natural",
+            taskVerdict: "complete",
+            whatWorkedRu: "Ответ понятен и уместен.",
+            correctionRu: "",
+            betterGreek: "γεια σου",
+            explanationRu: "Ответ относится к вопросу.",
+            missingCriteriaRu: []
+          }
         })
       });
       return;
@@ -285,43 +455,110 @@ function toolCall(name, args) {
 }
 
 function makeMockScenario(topicFamily) {
+  const variants = {
+    "Покупка в продуктовом магазине": {
+      suffix: "хлеб в небольшом магазине",
+      brief: "Нужно купить хлеб и назвать количество.",
+      role: "продавец",
+      mission: "Поздороваться, попросить хлеб и назвать количество.",
+      focus: "ψωμί",
+      prompt: "ψωμί;",
+      task: "Попросить хлеб.",
+      example: "θέλω ψωμί",
+      targetWords: ["γεια", "σου", "ψωμί", "θέλω", "ένα", "ευχαριστώ", "παρακαλώ"]
+    },
+    "Поиск дороги к пляжу, аптеке или остановке": {
+      suffix: "дорога в городе",
+      brief: "Нужно спросить дорогу и уточнить направление.",
+      role: "прохожая",
+      mission: "Поздороваться и спросить дорогу.",
+      focus: "πού",
+      prompt: "πού;",
+      task: "Спросить дорогу.",
+      example: "πού δρόμος",
+      targetWords: ["γεια", "σου", "πού", "δρόμος", "πάω", "ευχαριστώ", "παρακαλώ"]
+    },
+    "Заказ в кофейне": {
+      suffix: "чай у стойки",
+      brief: "Нужно заказать чай и назвать количество.",
+      role: "бариста",
+      mission: "Поздороваться, попросить чай и назвать количество.",
+      focus: "τσάι",
+      prompt: "τσάι;",
+      task: "Попросить чай.",
+      example: "θέλω τσάι",
+      targetWords: ["γεια", "σου", "τσάι", "θέλω", "ένα", "ευχαριστώ", "παρακαλώ"]
+    }
+  };
+  const variant =
+    variants[topicFamily] ||
+    (/рынк/u.test(topicFamily)
+      ? variants["Покупка в продуктовом магазине"]
+      : variants["Заказ в кофейне"]);
   return {
-    topicTitle: `${topicFamily}: чай у стойки`,
-    topicBrief: "Утро в маленькой кофейне, нужно заказать чай.",
+    topicTitle: `${topicFamily}: ${variant.suffix}`,
+    topicBrief: variant.brief,
     characterName: "Мария",
-    characterRole: "бариста",
+    characterRole: variant.role,
     characterGender: "женский",
     characterPersonality: "спокойная и внимательная",
-    learnerMission: "Поздороваться, попросить чай и уточнить количество.",
+    learnerMission: variant.mission,
     starterGreek: "γεια σου;",
     conversationPlan: [
-      {
+      makeMockGoal("goal-1", {
         assistantMove: "Поздороваться.",
         assistantQuestionGreek: "γεια σου;",
         learnerTask: "Поздороваться.",
-        completionSignal: "Ученик поздоровался."
-      },
-      {
-        assistantMove: "Уточнить напиток.",
-        assistantQuestionGreek: "τσάι;",
-        learnerTask: "Попросить чай.",
-        completionSignal: "Ученик попросил чай."
-      },
-      {
+        completionSignal: "Ученик поздоровался.",
+        acceptedGreek: ["γεια"],
+        exampleGreek: "γεια σου"
+      }),
+      makeMockGoal("goal-2", {
+        assistantMove: "Продолжить разговор по теме.",
+        assistantQuestionGreek: variant.prompt,
+        learnerTask: variant.task,
+        completionSignal: "Ученик выразил основную просьбу.",
+        acceptedGreek: [variant.focus],
+        exampleGreek: variant.example
+      }),
+      makeMockGoal("goal-3", {
         assistantMove: "Уточнить количество.",
         assistantQuestionGreek: "ένα;",
         learnerTask: "Назвать количество.",
-        completionSignal: "Ученик назвал количество."
-      },
-      {
+        completionSignal: "Ученик назвал количество.",
+        acceptedGreek: ["ένα"],
+        exampleGreek: "ένα"
+      }),
+      makeMockGoal("goal-4", {
         assistantMove: "Закрыть заказ.",
         assistantQuestionGreek: "ευχαριστώ;",
         learnerTask: "Поблагодарить.",
-        completionSignal: "Ученик поблагодарил."
+        completionSignal: "Ученик поблагодарил.",
+        acceptedGreek: ["ευχαριστώ"],
+        exampleGreek: "ευχαριστώ"
+      })
+    ],
+    targetWords: variant.targetWords,
+    difficulty: "easy"
+  };
+}
+
+function makeMockGoal(id, step) {
+  const { acceptedGreek, exampleGreek, ...base } = step;
+  return {
+    ...base,
+    id,
+    required: true,
+    slots: [
+      {
+        id: `${id}-main`,
+        labelRu: step.learnerTask,
+        required: true,
+        promptGreek: step.assistantQuestionGreek,
+        acceptedGreek
       }
     ],
-    targetWords: ["γεια", "σου", "τσάι", "ένα", "νερό", "καφέ", "ευχαριστώ", "παρακαλώ"],
-    difficulty: "easy"
+    exampleRepliesGreek: [exampleGreek]
   };
 }
 
@@ -331,6 +568,12 @@ async function readJsonBody(req) {
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+}
+
+async function readRawBody(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  return Buffer.concat(chunks);
 }
 
 function sendJson(res, status, payload) {

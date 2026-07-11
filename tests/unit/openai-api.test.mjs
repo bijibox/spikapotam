@@ -70,12 +70,13 @@ after(async () => {
 
 describe("OpenAI-backed API", () => {
   test("создает сценарий, нормализует его и сохраняет для следующих запросов", async () => {
-    const scenarioResponse = await postJson("/api/scenario", {});
+    const scenarioResponse = await postJson("/api/scenario", { topicFamily: "Заказ в кофейне" });
 
     assert.equal(scenarioResponse.source.assistant, "Spikapotam");
     assert.equal(scenarioResponse.scenario.characterVoice, "marin");
     assert.equal(scenarioResponse.scenario.starterGreek, "γεια σου;");
     assert.equal(scenarioResponse.scenario.conversationPlan[0].assistantQuestionGreek, "γεια σου;");
+    assert.equal(scenarioResponse.scenario.conversationGoals[0].slots[0].id, "goal-1-main");
     assert.match(scenarioResponse.scenario.topicTitle, /: чай у стойки$/);
     assert.equal(scenarioResponse.scenario.topicBrief, "Утро в маленькой кофейне, нужно заказать чай.");
     assert.equal(latestScenarioAgentRequest.model, "gpt-5.6-luna");
@@ -84,7 +85,7 @@ describe("OpenAI-backed API", () => {
     assert.equal("temperature" in latestScenarioAgentRequest, false);
     assert.deepEqual(
       scenarioResponse.scenario.targetWords.slice(0, 4),
-      ["γεια", "σου", "τσάι", "ένα"]
+      ["γεια", "σου", "τσάι", "θέλω"]
     );
     assert.equal(directScenarioRequestCount, 0);
 
@@ -106,6 +107,20 @@ describe("OpenAI-backed API", () => {
       partialCredit: 1,
       reason: "Ответ закрывает текущий шаг."
     });
+
+    const turnResponse = await postJson("/api/scenario/turn", {
+      scenarioId: scenarioResponse.id,
+      turnId: "turn-1",
+      transcript: "γεια σου",
+      recentDialogue: "Собеседник: γεια σου;\nПользователь: γεια σου",
+      progress: { activeGoalId: "goal-1", coveredSlotsByGoal: {} }
+    });
+    assert.equal(turnResponse.turnId, "turn-1");
+    assert.equal(turnResponse.review.languageVerdict, "natural");
+    assert.equal(turnResponse.review.taskVerdict, "complete");
+    assert.deepEqual(turnResponse.goalUpdates, [
+      { goalId: "goal-1", coveredSlotIds: ["goal-1-main"] }
+    ]);
   });
 
   test("передает нормализованный lesson brief в запрос агента", async () => {
@@ -115,6 +130,7 @@ describe("OpenAI-backed API", () => {
       difficulty: "MEDIUM",
       durationMinutes: "12",
       supportMode: "GUIDED",
+      dialogueMode: "GUIDED",
       preferredStepCount: 6
     });
 
@@ -125,6 +141,7 @@ describe("OpenAI-backed API", () => {
       durationMinutes: 12,
       supportMode: "guided",
       generationMode: "fast",
+      dialogueMode: "guided",
       preferredStepCount: 6
     });
 
@@ -137,6 +154,7 @@ describe("OpenAI-backed API", () => {
     assert.match(userPrompt, /"durationMinutes": 12/);
     assert.match(userPrompt, /"supportMode": "guided"/);
     assert.match(userPrompt, /"generationMode": "fast"/);
+    assert.match(userPrompt, /"dialogueMode": "guided"/);
     assert.match(userPrompt, /"preferredStepCount": 6/);
     assert.match(userPrompt, /Creative direction for this attempt/);
     assert.match(userPrompt, /"suggestedCharacterName":/);
@@ -225,6 +243,18 @@ describe("OpenAI-backed API", () => {
     const response = await postRaw("/api/scenario", {});
     assert.equal(response.status, 400);
     assert.match(response.body.error, /минимум 20/);
+  });
+
+  test("недоступная выбранная тема не подменяется напитками", async () => {
+    const response = await postRaw("/api/scenario", {
+      topicFamily: "Запись на экскурсию"
+    });
+
+    assert.equal(response.status, 422);
+    assert.equal(response.body.code, "scenario_needs_vocabulary");
+    assert.ok(response.body.missingWords.includes("экскурсия") === false);
+    assert.ok(response.body.missingWords.includes("εκδρομή"));
+    assert.equal(scenarioAgentRequestCount, 0);
   });
 
   test("невалидный agent draft не сохраняется в scenarioStore", async () => {
@@ -332,6 +362,30 @@ function createMockOpenAiServer() {
       });
       return;
     }
+    if (schemaName === "greek_lesson_turn") {
+      sendJson(res, 200, {
+        output_text: JSON.stringify({
+          turnKind: "answer",
+          dialogueAction: "follow_user",
+          understoodIntentRu: "Ученик ответил на реплику.",
+          goalUpdates: [{ goalId: "goal-1", coveredSlotIds: ["goal-1-main"] }],
+          nextFocusGoalId: "goal-2",
+          assistantReplyGreek: "τσάι;",
+          assistantReplyRu: "Чай?",
+          introducedPhrase: { greek: "", russian: "" },
+          review: {
+            languageVerdict: "natural",
+            taskVerdict: "complete",
+            whatWorkedRu: "Короткий ответ понятен и уместен.",
+            correctionRu: "",
+            betterGreek: "γεια σου",
+            explanationRu: "Ответ относится к заданному вопросу.",
+            missingCriteriaRu: []
+          }
+        })
+      });
+      return;
+    }
     if (schemaName === "greek_dictionary_import") {
       sendJson(res, 200, {
         output_text: JSON.stringify({
@@ -409,43 +463,110 @@ function toolCall(name, args) {
 }
 
 function makeMockScenario(topicFamily) {
+  const variants = {
+    "Покупка в продуктовом магазине": {
+      suffix: "хлеб в небольшом магазине",
+      brief: "Нужно купить хлеб и назвать количество.",
+      role: "продавец",
+      mission: "Поздороваться, попросить хлеб и назвать количество.",
+      focus: "ψωμί",
+      prompt: "ψωμί;",
+      task: "Попросить хлеб.",
+      example: "θέλω ψωμί",
+      targetWords: ["γεια", "σου", "ψωμί", "θέλω", "ένα", "ευχαριστώ", "παρακαλώ"]
+    },
+    "Поиск дороги к пляжу, аптеке или остановке": {
+      suffix: "дорога в городе",
+      brief: "Нужно спросить дорогу и уточнить направление.",
+      role: "прохожая",
+      mission: "Поздороваться и спросить дорогу.",
+      focus: "πού",
+      prompt: "πού;",
+      task: "Спросить дорогу.",
+      example: "πού δρόμος",
+      targetWords: ["γεια", "σου", "πού", "δρόμος", "πάω", "ευχαριστώ", "παρακαλώ"]
+    },
+    "Заказ в кофейне": {
+      suffix: "чай у стойки",
+      brief: "Утро в маленькой кофейне, нужно заказать чай.",
+      role: "бариста",
+      mission: "Поздороваться, попросить чай и уточнить количество.",
+      focus: "τσάι",
+      prompt: "τσάι;",
+      task: "Попросить чай.",
+      example: "θέλω τσάι",
+      targetWords: ["γεια", "σου", "τσάι", "θέλω", "ένα", "ευχαριστώ", "παρακαλώ"]
+    }
+  };
+  const variant =
+    variants[topicFamily] ||
+    (/рынк/u.test(topicFamily)
+      ? variants["Покупка в продуктовом магазине"]
+      : variants["Заказ в кофейне"]);
   return {
-    topicTitle: `${topicFamily}: чай у стойки`,
-    topicBrief: "Утро в маленькой кофейне, нужно заказать чай.",
+    topicTitle: `${topicFamily}: ${variant.suffix}`,
+    topicBrief: variant.brief,
     characterName: "Мария",
-    characterRole: "бариста",
+    characterRole: variant.role,
     characterGender: "женский",
     characterPersonality: "спокойная",
-    learnerMission: "Поздороваться, попросить чай и уточнить количество.",
+    learnerMission: variant.mission,
     starterGreek: "γεια σου;",
     conversationPlan: [
-      {
+      makeMockGoal("goal-1", {
         assistantMove: "Поздороваться.",
         assistantQuestionGreek: "γεια σου;",
         learnerTask: "Поздороваться.",
-        completionSignal: "Ученик поздоровался."
-      },
-      {
-        assistantMove: "Спросить напиток.",
-        assistantQuestionGreek: "τσάι;",
-        learnerTask: "Попросить чай.",
-        completionSignal: "Ученик попросил чай."
-      },
-      {
+        completionSignal: "Ученик поздоровался.",
+        acceptedGreek: ["γεια"],
+        exampleGreek: "γεια σου"
+      }),
+      makeMockGoal("goal-2", {
+        assistantMove: "Продолжить разговор по теме.",
+        assistantQuestionGreek: variant.prompt,
+        learnerTask: variant.task,
+        completionSignal: "Ученик выразил основную просьбу.",
+        acceptedGreek: [variant.focus],
+        exampleGreek: variant.example
+      }),
+      makeMockGoal("goal-3", {
         assistantMove: "Спросить количество.",
         assistantQuestionGreek: "ένα;",
         learnerTask: "Назвать количество.",
-        completionSignal: "Ученик назвал количество."
-      },
-      {
+        completionSignal: "Ученик назвал количество.",
+        acceptedGreek: ["ένα"],
+        exampleGreek: "ένα"
+      }),
+      makeMockGoal("goal-4", {
         assistantMove: "Закрыть заказ.",
         assistantQuestionGreek: "ευχαριστώ;",
         learnerTask: "Поблагодарить.",
-        completionSignal: "Ученик поблагодарил."
+        completionSignal: "Ученик поблагодарил.",
+        acceptedGreek: ["ευχαριστώ"],
+        exampleGreek: "ευχαριστώ"
+      })
+    ],
+    targetWords: variant.targetWords,
+    difficulty: "easy"
+  };
+}
+
+function makeMockGoal(id, step) {
+  const { acceptedGreek, exampleGreek, ...base } = step;
+  return {
+    ...base,
+    id,
+    required: true,
+    slots: [
+      {
+        id: `${id}-main`,
+        labelRu: step.learnerTask,
+        required: true,
+        promptGreek: step.assistantQuestionGreek,
+        acceptedGreek
       }
     ],
-    targetWords: ["γεια", "σου", "τσάι", "ένα", "νερό", "καφέ", "ευχαριστώ", "παρακαλώ"],
-    difficulty: "easy"
+    exampleRepliesGreek: [exampleGreek]
   };
 }
 

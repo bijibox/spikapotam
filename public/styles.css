@@ -574,6 +574,10 @@ body[data-app-mode="live"] .topbar-dot {
   grid-column: 1 / -1;
 }
 
+.dialogue-mode-section {
+  grid-column: 1 / -1;
+}
+
 .segmented-control {
   display: flex;
   min-height: 48px;
@@ -1498,6 +1502,71 @@ body[data-app-mode="live"] .sound-wave--three { animation-delay: 1s; }
   color: #fff;
   font-size: 15px;
   font-weight: 650;
+}
+
+.latest-turn-review {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 14px 16px;
+  color: var(--ink);
+  border: 1px solid rgb(255 255 255 / 15%);
+  background: #fff;
+  border-radius: 12px;
+}
+
+.latest-turn-review[hidden] {
+  display: none;
+}
+
+.latest-turn-review > strong,
+.latest-turn-review p {
+  margin: 0;
+}
+
+.latest-turn-review[data-status="pending"] {
+  color: #35584f;
+  background: #f4f8f6;
+}
+
+.latest-turn-review[data-status="failed"] {
+  color: var(--red);
+  border-color: #efb7af;
+  background: var(--red-soft);
+}
+
+.latest-review-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.latest-review-badges span {
+  padding: 4px 8px;
+  color: var(--green-dark);
+  background: var(--surface-mint);
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 750;
+}
+
+.latest-turn-review details summary {
+  width: fit-content;
+  color: var(--green);
+  font-size: 11px;
+  font-weight: 750;
+}
+
+.latest-turn-review details p {
+  margin-top: 8px;
+  white-space: pre-line;
+  font-size: 12px;
+}
+
+body[data-dialogue-mode="free"] .step-progress-rail,
+body[data-dialogue-mode="free"] .acceptance-brief {
+  display: none;
 }
 
 .training-recap {
