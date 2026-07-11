@@ -18,6 +18,7 @@ let mockOpenAiServer;
 let mockOpenAiBaseUrl;
 let realtimeRequestCount = 0;
 let directScenarioRequestCount = 0;
+let scenarioAgentRequestCount = 0;
 let scenarioAgentMode = "valid";
 let latestScenarioAgentRequest = null;
 
@@ -47,6 +48,7 @@ before(async () => {
 beforeEach(async () => {
   realtimeRequestCount = 0;
   directScenarioRequestCount = 0;
+  scenarioAgentRequestCount = 0;
   scenarioAgentMode = "valid";
   latestScenarioAgentRequest = null;
   await fs.copyFile(fixturePath, dictionaryPath);
@@ -76,9 +78,10 @@ describe("OpenAI-backed API", () => {
     assert.equal(scenarioResponse.scenario.conversationPlan[0].assistantQuestionGreek, "γεια σου;");
     assert.match(scenarioResponse.scenario.topicTitle, /: чай у стойки$/);
     assert.equal(scenarioResponse.scenario.topicBrief, "Утро в маленькой кофейне, нужно заказать чай.");
-    assert.equal(latestScenarioAgentRequest.model, "gpt-5.5");
+    assert.equal(latestScenarioAgentRequest.model, "gpt-5.6-luna");
     assert.equal(latestScenarioAgentRequest.reasoning.effort, "medium");
     assert.equal(latestScenarioAgentRequest.service_tier, "priority");
+    assert.equal("temperature" in latestScenarioAgentRequest, false);
     assert.deepEqual(
       scenarioResponse.scenario.targetWords.slice(0, 4),
       ["γεια", "σου", "τσάι", "ένα"]
@@ -103,6 +106,50 @@ describe("OpenAI-backed API", () => {
       partialCredit: 1,
       reason: "Ответ закрывает текущий шаг."
     });
+  });
+
+  test("передает нормализованный lesson brief в запрос агента", async () => {
+    const scenarioResponse = await postJson("/api/scenario", {
+      topicFamily: "  заказ В кофейне ",
+      goal: "  Попросить чай без перехода на русский  ",
+      difficulty: "MEDIUM",
+      durationMinutes: "12",
+      supportMode: "GUIDED",
+      preferredStepCount: 6
+    });
+
+    assert.deepEqual(scenarioResponse.lessonBrief, {
+      topicFamily: "Заказ в кофейне",
+      goal: "Попросить чай без перехода на русский",
+      difficulty: "medium",
+      durationMinutes: 12,
+      supportMode: "guided",
+      generationMode: "fast",
+      preferredStepCount: 6
+    });
+
+    const userPrompt =
+      latestScenarioAgentRequest.input.findLast((item) => item.role === "user")?.content || "";
+    assert.match(userPrompt, /Normalized lesson brief:/);
+    assert.match(userPrompt, /"topicFamily": "Заказ в кофейне"/);
+    assert.match(userPrompt, /"goal": "Попросить чай без перехода на русский"/);
+    assert.match(userPrompt, /"difficulty": "medium"/);
+    assert.match(userPrompt, /"durationMinutes": 12/);
+    assert.match(userPrompt, /"supportMode": "guided"/);
+    assert.match(userPrompt, /"generationMode": "fast"/);
+    assert.match(userPrompt, /"preferredStepCount": 6/);
+    assert.match(userPrompt, /Creative direction for this attempt/);
+    assert.match(userPrompt, /"suggestedCharacterName":/);
+  });
+
+  test("режим продуманного сюжета использует Terra high", async () => {
+    const scenarioResponse = await postJson("/api/scenario", {
+      generationMode: "thoughtful"
+    });
+
+    assert.equal(scenarioResponse.lessonBrief.generationMode, "thoughtful");
+    assert.equal(latestScenarioAgentRequest.model, "gpt-5.6-terra");
+    assert.equal(latestScenarioAgentRequest.reasoning.effort, "high");
   });
 
   test("импорт слов фильтрует дубли и сохраняет добавления", async () => {
@@ -198,6 +245,23 @@ describe("OpenAI-backed API", () => {
     assert.equal(app.getScenarioStoreSize(), beforeSize);
     assert.equal(directScenarioRequestCount, 0);
   });
+
+  test("исчерпанная квота OpenAI не маскируется под ошибку плана и не ретраится", async () => {
+    scenarioAgentMode = "quota";
+
+    const originalConsoleError = console.error;
+    console.error = () => {};
+    let response;
+    try {
+      response = await postRaw("/api/scenario", {});
+    } finally {
+      console.error = originalConsoleError;
+    }
+
+    assert.equal(response.status, 502);
+    assert.match(response.body.error, /Квота OpenAI исчерпана/);
+    assert.equal(scenarioAgentRequestCount, 1);
+  });
 });
 
 function createMockOpenAiServer() {
@@ -232,7 +296,18 @@ function createMockOpenAiServer() {
 
     const schemaName = body?.text?.format?.name || "";
     if (Array.isArray(body.tools) && body.tools.some((tool) => tool.name === "set_topic")) {
+      scenarioAgentRequestCount += 1;
       latestScenarioAgentRequest = body;
+      if (scenarioAgentMode === "quota") {
+        sendJson(res, 429, {
+          error: {
+            message: "quota exceeded",
+            type: "insufficient_quota",
+            code: "insufficient_quota"
+          }
+        });
+        return;
+      }
       sendJson(res, 200, {
         output: mockScenarioAgentOutput(body, scenarioAgentMode)
       });

@@ -239,6 +239,44 @@ describe("сценарии и промпты", () => {
     );
   });
 
+  test("normalizeLessonBrief ограничивает пользовательские настройки безопасными значениями", () => {
+    const lessonBrief = app.normalizeLessonBrief({
+      topicFamily: "Несуществующая тема",
+      goal: `  ${"я".repeat(220)}  `,
+      difficulty: "hard",
+      durationMinutes: 9,
+      supportMode: "strict",
+      generationMode: "unknown",
+      preferredStepCount: 99
+    });
+
+    assert.equal(lessonBrief.topicFamily, "");
+    assert.equal(lessonBrief.goal.length, 180);
+    assert.equal(lessonBrief.difficulty, "easy");
+    assert.equal(lessonBrief.durationMinutes, 8);
+    assert.equal(lessonBrief.supportMode, "balanced");
+    assert.equal(lessonBrief.generationMode, "fast");
+    assert.equal(lessonBrief.preferredStepCount, 6);
+    assert.equal(app.normalizeLessonBrief({ preferredStepCount: "" }).preferredStepCount, 5);
+  });
+
+  test("lesson brief задает realtime тон поддержки", async () => {
+    const knownWords = await app.readDictionary();
+    const scenario = makeValidScenarioDraft(knownWords);
+    const instructions = app.buildRealtimeInstructions(scenario, knownWords, {
+      topicFamily: "Заказ в кофейне",
+      goal: "Уверенно попросить чай",
+      difficulty: "easy",
+      durationMinutes: 5,
+      supportMode: "guided",
+      preferredStepCount: 4
+    });
+
+    assert.match(instructions, /Режим поддержки: guided/);
+    assert.match(instructions, /Будь терпеливым, спокойным и ободряющим/);
+    assert.match(instructions, /Пользовательская цель: "Уверенно попросить чай"/);
+  });
+
   test("finish_scenario отклоняет draft с неизвестными греческими словами", async () => {
     const knownWords = await app.readDictionary();
     const draft = makeValidScenarioDraft(knownWords);
@@ -263,7 +301,7 @@ describe("сценарии и промпты", () => {
     assert.ok(validation.errors.some((error) => error.code === "starter_plan_mismatch"));
   });
 
-  test("targetWords меньше 8 блокируют финал", async () => {
+  test("targetWords меньше 5 блокируют финал", async () => {
     const knownWords = await app.readDictionary();
     const draft = makeValidScenarioDraft(knownWords);
     draft.targetWords = ["γεια", "σου", "τσάι"];
@@ -411,7 +449,7 @@ describe("защита и HTTP API", () => {
   test("static слой отдает index, HEAD без тела и 404 для отсутствующего файла", async () => {
     const page = await fetch(`${baseUrl}/`);
     assert.equal(page.status, 200);
-    assert.match(await page.text(), /Голосовая практика греческого/);
+    assert.match(await page.text(), /Spikapotam · Разговорный греческий/);
 
     const head = await fetch(`${baseUrl}/styles.css`, { method: "HEAD" });
     assert.equal(head.status, 200);
